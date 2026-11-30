@@ -1,12 +1,17 @@
 """Execute additive 014 DDL against an actual disposable SQLite database."""
 from pathlib import Path
 import importlib.util
+import sys
 import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import IntegrityError
+_backend_root = Path(__file__).resolve().parents[3] / 'backend'
+_saved_path = list(sys.path)
+sys.path[:] = [p for p in sys.path if Path(p or '.').resolve() != _backend_root]
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+sys.path[:] = _saved_path
 from amc_publication.models import Base
 
 MIGRATION=Path(__file__).resolve().parents[3]/'backend/alembic/versions/014_publication_scope_claim_v31.py'

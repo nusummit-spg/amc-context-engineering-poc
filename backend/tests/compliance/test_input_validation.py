@@ -64,20 +64,32 @@ def test_audit_fund_request_validation():
 
 @pytest.mark.asyncio
 async def test_audit_report_date_validation(app_instance):
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.core.database import SessionLocal
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        if not db.query(AuthUser).filter(AuthUser.username == "comp_val_user").first():
+            db.add(AuthUser(username="comp_val_user", password_hash="", display_name="Validator", email="comp_val@amc.com", role="compliance_officer", status="Active"))
+            db.commit()
+    token, _ = issue_session_token("comp_val_user", get_settings().auth_secret_key, 60)
+    headers = {"Authorization": f"Bearer {token}"}
+
     transport = ASGITransport(app=app_instance)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # Invalid date format
-        resp = await client.get("/api/compliance/audit-report?start_date=2024/01/01&end_date=2024/02/01")
+        resp = await client.get("/api/compliance/audit-report?start_date=2024/01/01&end_date=2024/02/01", headers=headers)
         assert resp.status_code == 400
         assert "Invalid date format" in resp.json()["detail"]
 
         # start_date > end_date
-        resp2 = await client.get("/api/compliance/audit-report?start_date=2024-05-01&end_date=2024-01-01")
+        resp2 = await client.get("/api/compliance/audit-report?start_date=2024-05-01&end_date=2024-01-01", headers=headers)
         assert resp2.status_code == 400
         assert "must be earlier than or equal to end_date" in resp2.json()["detail"]
 
         # Valid date range
-        resp3 = await client.get("/api/compliance/audit-report?start_date=2024-01-01&end_date=2024-05-01")
+        resp3 = await client.get("/api/compliance/audit-report?start_date=2024-01-01&end_date=2024-05-01", headers=headers)
         assert resp3.status_code == 200
         data = resp3.json()
         assert "remediation_rate" in data

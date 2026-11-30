@@ -4,7 +4,7 @@ export default function TextInput({ value, onChange, placeholder, label, labelVi
       {labelVisible && label && <div className="stSelectbox-label">{label}</div>}
       <input
         type={type}
-        value={value}
+        value={value ?? ""}
         placeholder={placeholder}
         disabled={disabled}
         onChange={(e) => onChange && onChange(e.target.value)}

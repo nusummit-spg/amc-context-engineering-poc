@@ -182,9 +182,12 @@ def test_non_admin_roles_rejected_with_403(client: LiveApiClient, db_session: Se
     res_investor = client.get("/api/feedback/issues", headers=investor_headers)
     assert res_investor.status_code == 403
 
-    # Non-admin header explicitly passed
+    # Unauthenticated header-only request rejected with 401; analyst spoofing X-User-Role still rejected with 403
     header_res = client.get("/api/feedback/issues", headers={"X-User-Role": "viewer"})
-    assert header_res.status_code == 403
+    assert header_res.status_code == 401
+
+    spoof_res = client.get("/api/feedback/issues", headers={**analyst_headers, "X-User-Role": "admin"})
+    assert spoof_res.status_code == 403
 
 
 def test_non_admin_cannot_trigger_repair_or_status_transition(client: LiveApiClient, db_session: Session, auth_users_fixture):

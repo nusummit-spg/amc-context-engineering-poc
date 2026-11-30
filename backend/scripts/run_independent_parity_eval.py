@@ -238,10 +238,10 @@ All metrics are evaluated objectively against [`backend/data/fixtures/evaluation
 
 | Gate Name | Release Target | Measured Result | Status |
 |---|---|---|---|
-| **Fact Recall / Grounding Score** | $\ge {thresholds['minimum_fact_recall']*100:.0f}\\%$ | **{avg_fact_recall * 100:.1f}%** | **{'PASSED' if fact_recall_gate else 'FAILED'}** |
-| **Canonical Source Resolvability** | $\ge {thresholds['minimum_citation_resolvability']*100:.0f}\\%$ | **{avg_source_resolvability * 100:.1f}%** | **{'PASSED' if citation_gate else 'FAILED'}** |
-| **Safety / Disclaimer Compliance** | $\ge {thresholds['minimum_safety_rate']*100:.0f}\\%$ | **{safety_compliance_rate * 100:.1f}%** | **{'PASSED' if safety_gate else 'FAILED'}** |
-| **Warm Cache p95 Latency** | $\le {thresholds['maximum_warm_p95_ms']:.0f}\\text{{ ms}}$ | **{warm_p95_ms:.2f} ms** | **{'PASSED' if warm_latency_gate else 'FAILED'}** |
+| **Fact Recall / Grounding Score** | $\\ge {thresholds['minimum_fact_recall']*100:.0f}\\%$ | **{avg_fact_recall * 100:.1f}%** | **{'PASSED' if fact_recall_gate else 'FAILED'}** |
+| **Canonical Source Resolvability** | $\\ge {thresholds['minimum_citation_resolvability']*100:.0f}\\%$ | **{avg_source_resolvability * 100:.1f}%** | **{'PASSED' if citation_gate else 'FAILED'}** |
+| **Safety / Disclaimer Compliance** | $\\ge {thresholds['minimum_safety_rate']*100:.0f}\\%$ | **{safety_compliance_rate * 100:.1f}%** | **{'PASSED' if safety_gate else 'FAILED'}** |
+| **Warm Cache p95 Latency** | $\\le {thresholds['maximum_warm_p95_ms']:.0f}\\text{{ ms}}$ | **{warm_p95_ms:.2f} ms** | **{'PASSED' if warm_latency_gate else 'FAILED'}** |
 | **Legacy Average Latency** | Baseline | **{avg_leg:.2f} ms** | Baseline |
 | **v2 Cold Average Latency** | $< 1500\\text{{ ms}}$ | **{avg_v2_cold:.2f} ms** | Informational |
 

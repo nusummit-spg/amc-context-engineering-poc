@@ -86,8 +86,9 @@ export default function AdminAuditTab() {
     setLoadingLogs(true);
     try {
       const resp = await fetchAuditLogs(30);
-      if (resp && resp.lines && resp.lines.length > 0) {
-        setAuditLines(resp.lines);
+      const raw = resp?.lines || resp?.entries || [];
+      if (Array.isArray(raw)) {
+        setAuditLines(raw.map((e) => (typeof e === "string" ? e : JSON.stringify(e))));
       }
     } catch (err) {
       console.warn("Could not refresh audit logs:", err);
@@ -168,7 +169,7 @@ export default function AdminAuditTab() {
             Cognitive Intent Cache &amp; Green AI Savings Ledger
           </h3>
           <div className="stCaption" style={{ marginTop: 4 }}>
-            Multi-tiered cognitive caching: Stage 1 $O(1)$ Fingerprint Probe (&lt;1ms) + Stage 2 Domain-Partitioned Cosine Similarity (0.92–0.95) with Date-Entity Guards.
+            Multi-tiered cognitive caching: Stage 1 O(1) Fingerprint Probe (&lt;1ms) + Stage 2 Domain-Partitioned Cosine Similarity (0.92–0.95) with Date-Entity Guards.
           </div>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>

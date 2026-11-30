@@ -1,4 +1,4 @@
-    #!/usr/bin/env python3
+#!/usr/bin/env python3
 """Alembic revision DAG preflight — fail fast on broken ancestry.
 
 W22-01 / B01 fix: validates the full revision graph before any DDL runs.
@@ -15,7 +15,10 @@ from pathlib import Path
 
 _here = Path(__file__).resolve().parent
 _backend = _here.parent if _here.name == "scripts" else _here
-sys.path.insert(0, str(_backend))
+# Remove backend root from sys.path before importing alembic so backend/alembic/ never shadows site-packages/alembic
+_backend_str = str(_backend)
+_clean_path = [p for p in sys.path if Path(p or ".").resolve() != _backend]
+sys.path[:] = _clean_path
 
 def main() -> int:
     try:

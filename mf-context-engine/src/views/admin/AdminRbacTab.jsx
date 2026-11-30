@@ -16,7 +16,11 @@ export default function AdminRbacTab() {
     const perms = ROLE_PERMISSIONS[role] || {};
     return {
       "Role Name": role,
-      "Authorized Domains": domains,
+      "Authorized Domains": (
+        <div style={{ whiteSpace: "normal", maxWidth: "360px", lineHeight: 1.35, textAlign: "left" }}>
+          {domains}
+        </div>
+      ),
       "Admin Access": <BoolCell value={perms.can_view_admin_panel} />,
       "Audit Logs": <BoolCell value={perms.can_view_audit_logs} />,
       "Unredacted PII": <BoolCell value={perms.can_view_unredacted_pii} />,
@@ -31,6 +35,7 @@ export default function AdminRbacTab() {
       <DataFrame
         columns={["Role Name", "Authorized Domains", "Admin Access", "Audit Logs", "Unredacted PII", "Cypher Tool", "Compare & Analytics"]}
         rows={rows}
+        wrapColumns={["Authorized Domains"]}
       />
 
       <blockquote className="stMarkdownBlockquote">

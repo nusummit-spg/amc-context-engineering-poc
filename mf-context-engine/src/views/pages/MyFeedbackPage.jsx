@@ -185,7 +185,7 @@ export default function MyFeedbackPage() {
           <TextInput
             placeholder="Search your reported queries, categories, or entities..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(val) => setSearchQuery(val)}
           />
         </div>
         <div style={{ width: "180px" }}>

@@ -245,6 +245,9 @@ class AMCAggregationResponse(BaseModel):
     amc_rankings: List[AMCAggregationMetrics] = Field(..., description="Ranked list of AMCs")
     total_unique_amcs: int = Field(..., ge=0, description="Total number of unique AMCs analyzed")
     interpretation_guide: str = Field(..., description="Human-readable guidance on interpreting AMC metrics")
+    policy_blocked: bool = Field(default=False, description="True if aggregation was blocked by financial policy")
+    error_code: Optional[str] = Field(default=None, description="Typed error code when aggregation fails")
+    error_message: Optional[str] = Field(default=None, description="Policy or execution failure detail")
 
 
 class NAVAggregationMetrics(BaseModel):

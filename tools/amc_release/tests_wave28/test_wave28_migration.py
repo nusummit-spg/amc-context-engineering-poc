@@ -1,10 +1,15 @@
 """Apply actual 013 Alembic operations against a disposable SQLite DB."""
 from pathlib import Path
 import importlib.util
+import sys
 import pytest
 from sqlalchemy import create_engine,inspect,text
+_backend_root = Path(__file__).resolve().parents[3] / 'backend'
+_saved_path = list(sys.path)
+sys.path[:] = [p for p in sys.path if Path(p or '.').resolve() != _backend_root]
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+sys.path[:] = _saved_path
 from amc_publication.models import Base
 from amc_publication.active_authority28 import ActiveReceiptAuthority, AuthorityPreimage
 

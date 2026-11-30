@@ -1325,13 +1325,24 @@ export function AppStateProvider({ children }) {
     }
   }, []);
 
+  const normalizeUserRecord = (u) => ({
+    ...u,
+    full_name: u.full_name || u.display_name || u.username,
+    display_name: u.display_name || u.full_name || u.username,
+  });
+
+  const normalizeAuditEntries = (resp) => {
+    const raw = resp?.lines || resp?.entries;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((e) => (typeof e === "string" ? e : JSON.stringify(e)));
+  };
+
   const refreshAuditLogs = useCallback(async (limit = 30) => {
     try {
       const resp = await fetchAuditLogs(limit);
-      if (resp && resp.lines && resp.lines.length > 0) {
-        setAuditLines(resp.lines);
-        return resp.lines;
-      }
+      const lines = normalizeAuditEntries(resp);
+      setAuditLines(lines);
+      return lines;
     } catch (err) {
       console.warn("Could not refresh audit logs:", err);
     }
@@ -1340,9 +1351,10 @@ export function AppStateProvider({ children }) {
   const refreshProposedEdges = useCallback(async () => {
     try {
       const resp = await fetchProposedEdges();
-      if (resp && resp.edges && resp.edges.length > 0) {
-        setProposedEdges(resp.edges);
-        return resp.edges;
+      const list = resp?.edges || resp?.proposed_edges;
+      if (Array.isArray(list)) {
+        setProposedEdges(list);
+        return list;
       }
     } catch (err) {
       console.warn("Could not refresh proposed edges:", err);
@@ -1350,20 +1362,12 @@ export function AppStateProvider({ children }) {
   }, []);
 
   const confirmEdge = useCallback(async (id, authorizedBy = "sarah_compliance") => {
-    try {
-      await apiConfirmProposedEdge(id, authorizedBy);
-    } catch (err) {
-      console.warn("Backend edge confirm error:", err);
-    }
+    await apiConfirmProposedEdge(id, authorizedBy);
     setProposedEdges((prev) => prev.filter((p) => p.edge_id !== id));
   }, []);
 
   const rejectEdge = useCallback(async (id) => {
-    try {
-      await apiRejectProposedEdge(id);
-    } catch (err) {
-      console.warn("Backend edge reject error:", err);
-    }
+    await apiRejectProposedEdge(id);
     setProposedEdges((prev) => prev.filter((p) => p.edge_id !== id));
   }, []);
 
@@ -1373,9 +1377,11 @@ export function AppStateProvider({ children }) {
     setIsUsersSyncing(true);
     try {
       const u = await fetchUsers(options);
-      if (u && u.users && Array.isArray(u.users)) {
-        setUsers(u.users);
-        return u.users;
+      const rawList = Array.isArray(u) ? u : u?.users;
+      if (Array.isArray(rawList)) {
+        const normalized = rawList.map(normalizeUserRecord);
+        setUsers(normalized);
+        return normalized;
       }
     } catch (err) {
       console.warn("Failed to refresh users from backend:", err);
@@ -1387,22 +1393,18 @@ export function AppStateProvider({ children }) {
 
   const saveUserProfile = useCallback(
     async (profile) => {
-      let result = null;
-      try {
-        result = await apiSaveUser(profile);
-      } catch (err) {
-        console.warn("Backend user save failed, applying locally:", err);
-      }
+      const result = await apiSaveUser(profile);
       try {
         const u = await fetchUsers();
-        if (u && u.users && Array.isArray(u.users)) {
-          setUsers(u.users);
+        const rawList = Array.isArray(u) ? u : u?.users;
+        if (Array.isArray(rawList)) {
+          setUsers(rawList.map(normalizeUserRecord));
           return result;
         }
       } catch {}
       setUsers((prev) => {
         const filtered = prev.filter((u) => u.username !== profile.username);
-        return [...filtered, profile];
+        return [...filtered, normalizeUserRecord(profile)];
       });
       return result;
     },
@@ -1416,16 +1418,12 @@ export function AppStateProvider({ children }) {
       if (current && username && normalize(current) === normalize(username)) {
         throw new Error("Administrators cannot delete their own account.");
       }
-      try {
-        await apiDeleteUser(username);
-      } catch (err) {
-        console.warn("Backend user delete failed:", err);
-        throw err;
-      }
+      await apiDeleteUser(username);
       try {
         const u = await fetchUsers();
-        if (u && u.users && Array.isArray(u.users)) {
-          setUsers(u.users);
+        const rawList = Array.isArray(u) ? u : u?.users;
+        if (Array.isArray(rawList)) {
+          setUsers(rawList.map(normalizeUserRecord));
           return;
         }
       } catch {}
@@ -1456,11 +1454,13 @@ export function AppStateProvider({ children }) {
       if (!isAuthenticated || !authToken) return;
       try {
         const u = await fetchUsers();
-        if (u && u.users && u.users.length > 0) {
-          setUsers(u.users);
+        const rawList = Array.isArray(u) ? u : u?.users;
+        if (Array.isArray(rawList) && rawList.length > 0) {
+          const normalized = rawList.map(normalizeUserRecord);
+          setUsers(normalized);
           setActiveUsername((prev) => {
             const current = authedUsername || prev;
-            return u.users.some((x) => x.username === current) ? current : (u.users[0]?.username || prev);
+            return normalized.some((x) => x.username === current) ? current : (normalized[0]?.username || prev);
           });
         }
       } catch {
@@ -1469,8 +1469,9 @@ export function AppStateProvider({ children }) {
 
       try {
         const audit = await fetchAuditLogs(30);
-        if (audit && audit.lines && audit.lines.length > 0) {
-          setAuditLines(audit.lines);
+        const lines = normalizeAuditEntries(audit);
+        if (lines.length > 0) {
+          setAuditLines(lines);
         }
       } catch {}
 
@@ -1483,8 +1484,9 @@ export function AppStateProvider({ children }) {
 
       try {
         const edges = await fetchProposedEdges();
-        if (edges && edges.edges && edges.edges.length > 0) {
-          setProposedEdges(edges.edges);
+        const list = edges?.edges || edges?.proposed_edges;
+        if (Array.isArray(list) && list.length > 0) {
+          setProposedEdges(list);
         }
       } catch {}
     }

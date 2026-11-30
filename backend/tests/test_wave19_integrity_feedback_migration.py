@@ -4,21 +4,18 @@ import sys
 import importlib.util
 from hashlib import sha256
 
-# Handle local alembic directory shadowing the external package
+# Remove backend/ so backend/alembic/ never shadows site-packages/alembic during import
 _backend_dir = Path(__file__).resolve().parents[1]
-for i in reversed(range(len(sys.path))):
-    p = Path(sys.path[i])
-    if p.name == "alembic" and p.parent == _backend_dir:
-        sys.path.pop(i)
+_orig_sys_path = list(sys.path)
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _backend_dir]
 
-sys.path.insert(0, str(_backend_dir))
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+
+sys.path[:] = [str(_backend_dir), *[p for p in _orig_sys_path if str(p) != str(_backend_dir)]]
 import pytest
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
-
-# Import alembic after path cleanup
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 
 from amc_publication.models import Base
 from amc_publication.journal import Journal

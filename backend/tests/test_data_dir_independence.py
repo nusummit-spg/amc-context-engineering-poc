@@ -79,9 +79,11 @@ def test_ingestion_ledger_with_missing_dir():
         assert ledger.get_stage("doc_v1") == IngestionStage.PARSED.value
 
 
-def test_taxonomy_build_without_source_data():
-    """build_taxonomy must produce valid categories whether scanned or baseline."""
-    tax = build_taxonomy(verbose=False)
+def test_taxonomy_build_without_source_data(tmp_path):
+    """build_taxonomy must produce valid categories whether scanned or baseline without mutating repo taxonomy.json."""
+    target_tax = tmp_path / "taxonomy.json"
+    with patch("app.engine.config.TAXONOMY_PATH", target_tax):
+        tax = build_taxonomy(verbose=False)
     assert isinstance(tax, dict)
     assert "categories" in tax
     assert len(tax["categories"]) > 0
@@ -97,8 +99,19 @@ def test_api_routes_without_relying_on_data():
     assert docs_resp.status_code == 200
     assert isinstance(docs_resp.json(), list)
 
-    # 2. File retrieval endpoint for missing PDF returns 404 JSON, not 500
-    file_resp = client.get("/api/files/sample_not_found.pdf")
+    # 2. File retrieval endpoint requires auth (401) and returns 404 JSON when authenticated for missing PDF
+    unauth_file_resp = client.get("/api/files/sample_not_found.pdf")
+    assert unauth_file_resp.status_code == 401
+    from app.config import get_settings
+    from app.auth.security import issue_session_token
+    from app.core.database import SessionLocal
+    from app.schemas.auth_users_table import AuthUser
+    with SessionLocal() as db:
+        if not db.query(AuthUser).filter(AuthUser.username == "amc_admin").first():
+            db.add(AuthUser(username="amc_admin", password_hash="", display_name="AMC Admin", email="amc_admin@amc.com", role="Compliance & Regulatory Officer", status="Active"))
+            db.commit()
+    token, _ = issue_session_token("amc_admin", get_settings().auth_secret_key, 60)
+    file_resp = client.get("/api/files/sample_not_found.pdf", headers={"Authorization": f"Bearer {token}"})
     assert file_resp.status_code == 404
 
     # 3. Query route in traditional mode executes cleanly even if vector index is empty

@@ -29,13 +29,29 @@ def app_instance():
 
 
 
+def _comp_auth_headers(username: str = "comp_api_tester", role: str = "compliance_officer") -> dict:
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.core.database import SessionLocal
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        u = db.query(AuthUser).filter(AuthUser.username == username).first()
+        if not u:
+            db.add(AuthUser(username=username, password_hash="", display_name=username, email=f"{username}@amc.com", role=role, status="Active"))
+            db.commit()
+    token, _ = issue_session_token(username, get_settings().auth_secret_key, 60)
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.mark.asyncio
 async def test_api_compliance_scorecard(app_instance):
+    headers = _comp_auth_headers()
     async with AsyncClient(
         transport=ASGITransport(app=app_instance),
         base_url="http://test"
     ) as client:
-        response = await client.get("/api/compliance/scorecard?region=SEBI")
+        response = await client.get("/api/compliance/scorecard?region=SEBI", headers=headers)
         assert response.status_code == 200
         data = response.json()
         assert "overall_compliance_score" in data
@@ -47,11 +63,12 @@ async def test_api_compliance_scorecard(app_instance):
 
 @pytest.mark.asyncio
 async def test_api_compliance_load_rules(app_instance):
+    headers = _comp_auth_headers()
     async with AsyncClient(
         transport=ASGITransport(app=app_instance),
         base_url="http://test"
     ) as client:
-        response = await client.post("/api/compliance/load-rules")
+        response = await client.post("/api/compliance/load-rules", headers=headers)
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
@@ -60,12 +77,13 @@ async def test_api_compliance_load_rules(app_instance):
 
 @pytest.mark.asyncio
 async def test_api_compliance_audit_and_violations(app_instance):
+    headers = _comp_auth_headers()
     async with AsyncClient(
         transport=ASGITransport(app=app_instance),
         base_url="http://test"
     ) as client:
         # 1. Trigger Audit
-        audit_resp = await client.post("/api/compliance/audit?region=SEBI")
+        audit_resp = await client.post("/api/compliance/audit?region=SEBI", headers=headers)
         assert audit_resp.status_code == 200
         audit_data = audit_resp.json()
         assert audit_data["audit_id"].startswith("AUDIT_")
@@ -73,7 +91,7 @@ async def test_api_compliance_audit_and_violations(app_instance):
         assert audit_data["total_violations"] >= 1
 
         # 2. Get Violations
-        v_resp = await client.get("/api/compliance/violations?region=SEBI&severity=high")
+        v_resp = await client.get("/api/compliance/violations?region=SEBI&severity=high", headers=headers)
         assert v_resp.status_code == 200
         violations = v_resp.json()
         assert isinstance(violations, list)
@@ -81,17 +99,35 @@ async def test_api_compliance_audit_and_violations(app_instance):
             assert all(v["severity"] == "high" for v in violations)
 
         # 3. Fund Violations
-        f_resp = await client.get("/api/compliance/fund/Adani_Growth_2024/violations")
+        f_resp = await client.get("/api/compliance/fund/Adani_Growth_2024/violations", headers=headers)
         assert f_resp.status_code == 200
         f_violations = f_resp.json()
         assert isinstance(f_violations, list)
 
-        # 4. Resolve Violation
+        # 4. Resolve Violation (authenticated JWT)
         if violations:
+            from app.config import get_settings
+            from app.auth.security import issue_session_token
+            from app.core.database import SessionLocal
+            from app.schemas.auth_users_table import AuthUser
+
+            with SessionLocal() as db:
+                if not db.query(AuthUser).filter(AuthUser.username == "comp_api_resolver").first():
+                    db.add(AuthUser(
+                        username="comp_api_resolver",
+                        password_hash="",
+                        display_name="Compliance API Resolver",
+                        email="comp_api_resolver@amc.com",
+                        role="resolver",
+                        status="Active",
+                    ))
+                    db.commit()
+            token, _ = issue_session_token("comp_api_resolver", get_settings().auth_secret_key, 60)
             v_id = violations[0]["violation_id"]
             res_resp = await client.post(
                 f"/api/compliance/violations/{v_id}/resolve",
-                json={"resolution_action": "Portfolio rebalanced to 14.5% tech weight."}
+                json={"resolution_action": "Portfolio rebalanced to 14.5% tech weight."},
+                headers={"Authorization": f"Bearer {token}"},
             )
             assert res_resp.status_code == 200
             assert res_resp.json()["status"] == "remediated"
@@ -123,7 +159,7 @@ async def test_api_compliance_multi_agent_audit(app_instance):
                 "nav_upload_delay_minutes": 0,
             }
         }
-        response = await client.post("/api/compliance/agents/audit", json=payload)
+        response = await client.post("/api/compliance/agents/audit", json=payload, headers=_comp_auth_headers())
         assert response.status_code == 200
         data = response.json()
         assert data["fund_id"] == "Adani_Growth_2024"

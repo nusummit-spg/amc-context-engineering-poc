@@ -12,6 +12,16 @@ from app.schemas.auth_users_table import AuthUser
 
 personas = [
     {
+        "username": "amc_admin",
+        "password": "Compliance@2026",
+        "display_name": "AMC Administrator",
+        "role": "Compliance & Regulatory Officer",
+        "department": "Regulatory & Legal Compliance",
+        "email": "amc_admin@amc.com",
+        "avatar_initials": "AA",
+        "status": "Active"
+    },
+    {
         "username": "compliance_officer",
         "password": "Compliance@2026",
         "display_name": "Compliance Officer",
@@ -118,7 +128,7 @@ def main():
         db.commit()
 
     # Update users.json
-    json_path = Path("app/auth/data/users.json")
+    json_path = backend_dir / "app" / "auth" / "data" / "users.json"
     with open(json_path, "r", encoding="utf-8") as f:
         jdata = json.load(f)
 

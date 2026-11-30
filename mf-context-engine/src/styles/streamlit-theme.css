@@ -1535,10 +1535,11 @@ hr.stDivider {
    app.py CUSTOM_CSS — reproduced verbatim (selectors translated to classes)
    ========================================================================== */
 
-/* Tabs Layout — Touch-friendly horizontal scrolling on mobile & tablet */
+/* Tabs Layout — Wrap cleanly on desktop so no subtab clips, scroll horizontally on narrow phones */
 .stTabs-list {
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 8px 20px;
   border-bottom: 1px solid rgba(var(--ink-rgb), 0.15);
   overflow-x: auto;
   overflow-y: hidden;

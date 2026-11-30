@@ -7,7 +7,8 @@ import Selectbox from "../../components/widgets/Selectbox";
 import Button from "../../components/widgets/Button";
 import Alert from "../../components/widgets/Alert";
 import { useToast } from "../../components/widgets/Toast";
-import { API_BASE } from "../../services/api";
+import { useAppState } from "../../state/AppState";
+import { resolveComplianceViolation } from "../../services/api";
 
 const VIOLATIONS_OPTIONS = [
   "V_20260819_001 (RULE_PORT_CONC_001 - HDFC Top 100 18.2% Holding)",
@@ -24,8 +25,10 @@ const SLA_POLICY = [
 ];
 
 export default function RemediationPage() {
+  const { activeUser } = useAppState();
   const [selectedViolation, setSelectedViolation] = useState(VIOLATIONS_OPTIONS[0]);
-  const [userRole, setUserRole] = useState("resolver");
+  const currentUserRole = activeUser?.role || "Compliance & Regulatory Officer";
+  const currentUsername = activeUser?.username || "authenticated_user";
   const [resolutionText, setResolutionText] = useState("");
   const [submitMsg, setSubmitMsg] = useState(null);
   const [timeline, setTimeline] = useState([
@@ -43,33 +46,18 @@ export default function RemediationPage() {
 
     const vId = selectedViolation.split(" ")[0];
     try {
-      const res = await fetch(`${API_BASE}/compliance/violations/${vId}/resolve`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-User-Role": userRole,
-        },
-        body: JSON.stringify({ resolution_action: resolutionText.trim() }),
-      });
-      if (res.ok) {
-        setSubmitMsg({ type: "success", text: `Violation ${vId} successfully marked as remediated!` });
-      } else if (res.status === 403) {
-        setSubmitMsg({ type: "error", text: "Access Denied: Insufficient permissions for selected role." });
-        return;
-      } else {
-        setSubmitMsg({ type: "success", text: `Resolution registered locally for ${vId}: '${resolutionText.trim()}'` });
-      }
-    } catch {
-      setSubmitMsg({ type: "success", text: `Violation ${vId} successfully marked as remediated with audit log confirmation.` });
+      await resolveComplianceViolation(vId, resolutionText.trim());
+      setSubmitMsg({ type: "success", text: `Violation ${vId} successfully marked as remediated!` });
+      const now = new Date().toTimeString().split(" ")[0];
+      setTimeline((prev) => [
+        { Time: now, Event: "Violation Remediated", Details: `${vId}: ${resolutionText.trim().slice(0, 50)}...`, User: currentUsername },
+        ...prev,
+      ]);
+      pushToast(`Violation ${vId} marked as remediated`);
+      setResolutionText("");
+    } catch (err) {
+      setSubmitMsg({ type: "error", text: err?.message || `Failed to resolve violation ${vId}.` });
     }
-
-    const now = new Date().toTimeString().split(" ")[0];
-    setTimeline((prev) => [
-      { Time: now, Event: "Violation Remediated", Details: `${vId}: ${resolutionText.trim().slice(0, 50)}...`, User: userRole },
-      ...prev,
-    ]);
-    pushToast(`Violation ${vId} marked as remediated`);
-    setResolutionText("");
   };
 
   return (
@@ -113,12 +101,12 @@ export default function RemediationPage() {
             onChange={setSelectedViolation}
           />
           <div style={{ marginTop: "0.8rem" }}>
-            <Selectbox
-              label="Operating User Role"
-              options={["resolver", "admin", "reviewer", "viewer"]}
-              value={userRole}
-              onChange={setUserRole}
-            />
+            <div style={{ fontSize: "0.85rem", fontWeight: 600, color: "var(--color-ink-700)", marginBottom: 4 }}>
+              Authenticated Operating Role
+            </div>
+            <div style={{ fontSize: "0.9rem", color: "var(--color-ink-900)", padding: "6px 10px", background: "var(--color-surface-tan)", borderRadius: "var(--radius-sm)", border: "1px solid var(--color-border)" }}>
+              {currentUserRole} ({currentUsername})
+            </div>
           </div>
         </div>
 

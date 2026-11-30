@@ -16,14 +16,17 @@ Security hardening utilities for the AMC Compliance System:
 """
 import base64
 import hashlib
+import logging
 import time
 from collections import defaultdict
 from functools import wraps
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import Header, HTTPException, Request, status
 
 from app.models.compliance_models import Role
+
+logger = logging.getLogger("api.compliance.security")
 
 
 # ── Sliding Window Rate Limiter ────────────────────────────────────────
@@ -116,89 +119,78 @@ def limit_requests(max_requests: int = 100, window_seconds: int = 60):
 # ── RBAC Authorization ──────────────────────────────────────────────────
 
 def get_client_role(x_user_role: Optional[str] = Header(None)) -> Role:
-    """Extract and validate client user role from request headers.
-    
-    SECURITY FIX (G02-T03): Reject unauthenticated requests instead of defaulting to ADMIN.
-    This is a containment fix. Full JWT-based authentication required in Wave 1.
-    
-    Args:
-        x_user_role (Optional[str]): The x user role from header (temporary auth mechanism).
+    """Reject deprecated header-based role claims (SEC-02 closure).
 
-    Returns:
-        Role: Validated role enum.
-        
+    Header-based `X-User-Role` authentication is insecure and disabled across all routes.
+    Use JWT Bearer authentication (`CurrentUser`) instead.
+
     Raises:
-        HTTPException: 401 if no authentication provided, 400 if invalid role.
+        HTTPException: Always raises 401 Unauthorized.
     """
-    if not x_user_role:
-        # G02-T03 FIX: Reject instead of defaulting to ADMIN (GOV-01 containment)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required: X-User-Role header missing. "
-                   "This endpoint requires authentication. "
-                   "Wave 0 containment: header-based auth is temporary; JWT required in production."
-        )
+    logger.critical("DEPRECATED: X-User-Role header auth rejected (provided=%r). Use JWT Bearer token.", x_user_role)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="X-User-Role authentication disabled. Use Bearer token.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
-    role_str = x_user_role.lower().strip().replace(" ", "_")
-    try:
-        return Role(role_str)
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid X-User-Role: '{x_user_role}'. Must be one of: {[r.value for r in Role]}"
-        )
 
+def resolve_user_role(user: Any) -> Role:
+    """Map an authenticated JWT user's role claim to the canonical `Role` enum."""
+    role_raw = (getattr(user, "role", "") or "").strip().lower()
+    norm = role_raw.replace("&", "_").replace("/", "_").replace(" ", "_")
+    if "admin" in norm or "superuser" in norm:
+        return Role.ADMIN
+    if "compliance" in norm or "regulatory" in norm:
+        return Role.COMPLIANCE_OFFICER
+    if "review" in norm:
+        return Role.REVIEWER
+    if "resolv" in norm:
+        return Role.RESOLVER
+    return Role.VIEWER
+
+
+def require_jwt_roles(
+    current_user: Any,
+    allowed_roles: List[Role],
+    detail: Optional[str] = None,
+) -> Role:
+    """Enforce that the JWT-authenticated user holds one of `allowed_roles`."""
+    user_role = resolve_user_role(current_user)
+    if user_role not in allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail or f"Access denied. Requires one of roles: {[r.value for r in allowed_roles]}",
+        )
+    return user_role
 
 
 def require_roles(allowed_roles: List[Role]):
-    """Decorator to enforce role permissions on API routes.
-
-    Args:
-        allowed_roles (List[Role]): Collection or list of allowed roles.
-
-    Returns:
-        Result of the operation.
-    """
+    """Decorator to enforce JWT-verified role permissions on API routes."""
     def decorator(func: Callable):
-        """Decorator.
-
-        Args:
-            func (Callable): The func.
-
-        Returns:
-            Result of the operation.
-        """
         import inspect
         if inspect.iscoroutinefunction(func):
             @wraps(func)
             async def async_wrapper(*args, **kwargs):
-                """Async wrapper.
-
-                Returns:
-                    Result of the operation.
-                """
-                user_role = kwargs.get("current_role")
-                if user_role and user_role not in allowed_roles:
+                current_user = kwargs.get("current_user")
+                if not current_user:
                     raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail=f"Access denied. Requires one of roles: {[r.value for r in allowed_roles]}"
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Missing authentication token",
                     )
+                require_jwt_roles(current_user, allowed_roles)
                 return await func(*args, **kwargs)
             return async_wrapper
         else:
             @wraps(func)
             def sync_wrapper(*args, **kwargs):
-                """Sync wrapper.
-
-                Returns:
-                    Result of the operation.
-                """
-                user_role = kwargs.get("current_role")
-                if user_role and user_role not in allowed_roles:
+                current_user = kwargs.get("current_user")
+                if not current_user:
                     raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail=f"Access denied. Requires one of roles: {[r.value for r in allowed_roles]}"
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Missing authentication token",
                     )
+                require_jwt_roles(current_user, allowed_roles)
                 return func(*args, **kwargs)
             return sync_wrapper
     return decorator

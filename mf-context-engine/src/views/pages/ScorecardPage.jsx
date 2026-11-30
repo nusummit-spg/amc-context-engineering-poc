@@ -7,7 +7,7 @@ import Divider from "../../components/widgets/Divider";
 import DataFrame from "../../components/widgets/DataFrame";
 import BarChart from "../../components/widgets/BarChart";
 import { useToast } from "../../components/widgets/Toast";
-import { API_BASE } from "../../services/api";
+import { fetchComplianceScorecard } from "../../services/api";
 
 export default function ScorecardPage() {
   const [region, setRegion] = useState("SEBI");
@@ -18,13 +18,8 @@ export default function ScorecardPage() {
   const fetchScorecard = async (selectedRegion = region) => {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/compliance/scorecard?region=${selectedRegion}`);
-      if (res.ok) {
-        const data = await res.json();
-        setScorecard(data);
-      } else {
-        throw new Error("Backend response error");
-      }
+      const data = await fetchComplianceScorecard(selectedRegion);
+      setScorecard(data);
     } catch {
       // Offline / fallback calculation matching Streamlit
       setScorecard({

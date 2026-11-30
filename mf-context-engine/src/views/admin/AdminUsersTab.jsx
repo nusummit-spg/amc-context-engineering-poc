@@ -64,24 +64,40 @@ export default function AdminUsersTab() {
     }
   }, [removableUsers, delUser]);
 
+  const mapRoleToBackend = (displayOrEnum) => {
+    const raw = (displayOrEnum || "").toLowerCase().trim();
+    if (["admin", "compliance_officer", "analyst", "viewer", "reviewer"].includes(raw)) return raw;
+    if (raw.includes("compliance")) return "compliance_officer";
+    if (raw.includes("fund manager") || raw.includes("portfolio")) return "reviewer";
+    if (raw.includes("esg")) return "analyst";
+    if (raw.includes("sales")) return "reviewer";
+    if (raw.includes("retail") || raw.includes("investor")) return "viewer";
+    return "analyst";
+  };
+
   const handleSave = async () => {
     if (username && fullName) {
+      const cleanUsername = username.trim().toLowerCase();
       const userPayload = {
-        username: username.trim().toLowerCase(),
+        username: cleanUsername,
+        display_name: fullName.trim(),
         full_name: fullName.trim(),
-        role,
+        role: mapRoleToBackend(role),
         department: department.trim() || "General",
-        email: email.trim() || `${username.trim().toLowerCase()}@amc.com`,
+        email: email.trim() || `${cleanUsername}@amc.com`,
         status: "Active",
-        password: password.trim() || undefined,
       };
 
       try {
         const resp = await saveUserProfile(userPayload);
-        const assignedPwd = resp?.assigned_password || password.trim() || "Welcome@2026";
+        const tokenNote = resp?.invitation_token
+          ? ` Invitation token issued (one-time): '${resp.invitation_token}'.`
+          : resp?.message
+          ? ` ${resp.message}`
+          : "";
         setFormMsg({
           type: "success",
-          text: `User profile '${username.trim().toLowerCase()}' successfully saved and synchronized with data.db auth users! Login password: '${assignedPwd}'. The user can now log in using these credentials.`,
+          text: `User profile '${cleanUsername}' saved and synchronized with data.db.${tokenNote}`,
         });
         setUsername("");
         setFullName("");

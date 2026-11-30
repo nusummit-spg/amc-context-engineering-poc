@@ -103,9 +103,21 @@ def seed_pending_feedback(
     if categories is None:
         categories = ["F02"]
 
+    from app.schemas.chat_sessions_table import ChatSession
+
+    sess = ChatSession(
+        session_id=f"sess_{uid}",
+        user_id=actor_id,
+        created_at=now_iso,
+        updated_at=now_iso,
+    )
+    db.add(sess)
+    db.flush()
+
     qe = QueryEvidence(
         response_id=resp_id,
         session_id=f"sess_{uid}",
+        user_id=actor_id,
         query_text=query_text,
         assembled_context_json=[{"content": "mock"}],
         synthesis_output_json={"answer": "mock"},
@@ -152,11 +164,29 @@ def seed_pending_feedback(
     return resp_id, fb_id
 
 
+def _pf_headers(username: str, role: str) -> dict:
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        u = db.query(AuthUser).filter(AuthUser.username == username).first()
+        if not u:
+            db.add(AuthUser(username=username, password_hash="", display_name=username, email=f"{username}@amc.com", role=role, status="Active"))
+        else:
+            u.role = role
+            u.status = "Active"
+        db.commit()
+    tok, _ = issue_session_token(username, get_settings().auth_secret_key, 60)
+    return {"Authorization": f"Bearer {tok}"}
+
+
 def test_get_pending_notice_no_match(client):
     """GET /api/feedback/pending-notice returns null when no matching repair exists."""
     res = client.get(
         "/api/feedback/pending-notice",
         params={"query": "A completely unprecedented query with no previous reports 12345"},
+        headers=_pf_headers("pf_viewer", "viewer"),
     )
     assert res.status_code == 200
     data = res.json()
@@ -184,7 +214,7 @@ def test_get_pending_notice_with_match(client, db_session):
             "query": test_query,
             "actor_id": "user_beta",
         },
-        headers={"X-User-Role": "viewer"},
+        headers=_pf_headers("pf_viewer", "viewer"),
     )
     assert res.status_code == 200
     data = res.json()
@@ -211,14 +241,14 @@ def test_get_pending_notice_admin_privacy(client, db_session):
         actor_id="user_alpha",
     )
 
-    # Call with Admin header
+    # Call with Admin JWT
     res = client.get(
         "/api/feedback/pending-notice",
         params={
             "query": test_query,
             "actor_id": "user_admin",
         },
-        headers={"X-User-Role": "admin"},
+        headers=_pf_headers("pf_admin", "admin"),
     )
     assert res.status_code == 200
     notice = res.json()["pending_feedback_notice"]
@@ -239,10 +269,14 @@ def test_clear_intent_cache_invalidates_notice(client, db_session):
         actor_id="user_alpha",
     )
 
+    viewer_headers = _pf_headers("pf_viewer", "viewer")
+    admin_headers = _pf_headers("pf_admin", "admin")
+
     # Notice is visible before clear
     res1 = client.get(
         "/api/feedback/pending-notice",
         params={"query": test_query, "actor_id": "user_beta"},
+        headers=viewer_headers,
     )
     assert res1.status_code == 200
     assert res1.json()["pending_feedback_notice"] is not None
@@ -250,7 +284,7 @@ def test_clear_intent_cache_invalidates_notice(client, db_session):
     # Clear intent cache via admin API
     clear_res = client.post(
         "/api/admin/intent-cache/clear",
-        headers={"X-User-Role": "admin"},
+        headers=admin_headers,
     )
     assert clear_res.status_code == 200
     clear_data = clear_res.json()
@@ -260,6 +294,7 @@ def test_clear_intent_cache_invalidates_notice(client, db_session):
     res2 = client.get(
         "/api/feedback/pending-notice",
         params={"query": test_query, "actor_id": "user_beta"},
+        headers=viewer_headers,
     )
     assert res2.status_code == 200
     assert res2.json()["pending_feedback_notice"] is None

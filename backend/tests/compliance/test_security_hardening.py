@@ -10,8 +10,9 @@ test_security_hardening.py
 ==========================
 Tests sliding window rate limiting, RBAC role enforcement, and encryption.
 """
+from types import SimpleNamespace
 import pytest
-from app.compliance.security import InMemoryRateLimiter, ComplianceDataEncryptor, get_client_role
+from app.compliance.security import InMemoryRateLimiter, ComplianceDataEncryptor, get_client_role, resolve_user_role
 from app.models.compliance_models import Role
 from fastapi import HTTPException
 
@@ -45,10 +46,12 @@ def test_evidence_encryption_decryption():
 
 
 def test_rbac_role_parsing():
-    assert get_client_role("admin") == Role.ADMIN
-    assert get_client_role("resolver") == Role.RESOLVER
-    assert get_client_role("reviewer") == Role.REVIEWER
-    assert get_client_role("viewer") == Role.VIEWER
+    with pytest.raises(HTTPException) as exc_info:
+        get_client_role("admin")
+    assert exc_info.value.status_code == 401
 
-    with pytest.raises(HTTPException):
-        get_client_role("unauthorized_hacker")
+    assert resolve_user_role(SimpleNamespace(role="admin")) == Role.ADMIN
+    assert resolve_user_role(SimpleNamespace(role="resolver")) == Role.RESOLVER
+    assert resolve_user_role(SimpleNamespace(role="reviewer")) == Role.REVIEWER
+    assert resolve_user_role(SimpleNamespace(role="viewer")) == Role.VIEWER
+    assert resolve_user_role(SimpleNamespace(role="unauthorized_hacker")) == Role.VIEWER

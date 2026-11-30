@@ -4,7 +4,7 @@ import Selectbox from "../../components/widgets/Selectbox";
 import Divider from "../../components/widgets/Divider";
 import DataFrame from "../../components/widgets/DataFrame";
 import Alert from "../../components/widgets/Alert";
-import { API_BASE } from "../../services/api";
+import { fetchFundSchemes } from "../../services/api";
 
 const FUNDS_MATRIX = [
   { "Fund ID": "AXIS_BLUECHIP", Name: "Axis Bluechip Fund", Category: "Equity", "AUM (Cr)": "₹8,500.5", Portfolio: "WARN", Gov: "PASS", KYC: "PASS", Risk: "PASS", NAV: "PASS", Score: "91%" },
@@ -42,24 +42,21 @@ export default function FundsPage() {
   useEffect(() => {
     async function loadFunds() {
       try {
-        const res = await fetch(`${API_BASE}/audit-schema/fund-schemes`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 0) {
-            const mapped = data.map((f) => ({
-              "Fund ID": f.fund_id,
-              Name: f.name || f.fund_id,
-              Category: f.category || "Equity",
-              "AUM (Cr)": f.aum_crores ? `₹${Number(f.aum_crores).toLocaleString("en-IN")}` : "—",
-              Portfolio: f.fund_id === "AXIS_BLUECHIP" || f.fund_id === "SEBI_FUND_001" ? "WARN" : "PASS",
-              Gov: "PASS",
-              KYC: f.fund_id === "SEBI_FUND_004" ? "WARN" : "PASS",
-              Risk: f.fund_id === "SEBI_FUND_004" ? "WARN" : "PASS",
-              NAV: "PASS",
-              Score: f.fund_id === "AXIS_BLUECHIP" ? "91%" : f.fund_id === "SEBI_FUND_004" ? "82%" : "96%",
-            }));
-            setFunds(mapped);
-          }
+        const data = await fetchFundSchemes();
+        if (Array.isArray(data) && data.length > 0) {
+          const mapped = data.map((f) => ({
+            "Fund ID": f.fund_id,
+            Name: f.name || f.fund_id,
+            Category: f.category || "Equity",
+            "AUM (Cr)": f.aum_crores ? `₹${Number(f.aum_crores).toLocaleString("en-IN")}` : "—",
+            Portfolio: f.fund_id === "AXIS_BLUECHIP" || f.fund_id === "SEBI_FUND_001" ? "WARN" : "PASS",
+            Gov: "PASS",
+            KYC: f.fund_id === "SEBI_FUND_004" ? "WARN" : "PASS",
+            Risk: f.fund_id === "SEBI_FUND_004" ? "WARN" : "PASS",
+            NAV: "PASS",
+            Score: f.fund_id === "AXIS_BLUECHIP" ? "91%" : f.fund_id === "SEBI_FUND_004" ? "82%" : "96%",
+          }));
+          setFunds(mapped);
         }
       } catch (err) {
         // Fallback to static FUNDS_MATRIX

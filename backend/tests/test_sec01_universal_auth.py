@@ -170,6 +170,26 @@ class TestAdminIngestion:
         response = client.post("/api/admin/ingestion/upload")
         assert response.status_code == 401
 
+    def test_tasks_no_auth_401(self, client):
+        """GET /api/admin/ingestion/tasks without auth returns 401."""
+        response = client.get("/api/admin/ingestion/tasks")
+        assert response.status_code == 401
+
+    def test_tasks_admin_200(self, client, admin_headers):
+        """GET /api/admin/ingestion/tasks with admin role returns 200."""
+        response = client.get("/api/admin/ingestion/tasks?limit=10", headers=admin_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert "tasks" in data
+        assert "total" in data
+
+    def test_tasks_active_admin_200(self, client, admin_headers):
+        """GET /api/admin/ingestion/tasks/active with admin role returns 200."""
+        response = client.get("/api/admin/ingestion/tasks/active", headers=admin_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert "active_tasks" in data
+
 
 # ============================================================================
 # SEC-01-03: Admin Endpoints - Cache Management

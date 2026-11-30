@@ -189,8 +189,17 @@ def test_ui_feedback_background_task():
             "feedback_text": "SIP amount is Rs 1000 not Rs 500.",
         }
 
+        from app.auth.security import issue_session_token
+        from app.config import get_settings
+        from app.schemas.auth_users_table import AuthUser
+
+        if not db.query(AuthUser).filter(AuthUser.username == "live_fb_co").first():
+            db.add(AuthUser(username="live_fb_co", password_hash="", display_name="Live CO", email="live_co@amc.com", role="compliance_officer", status="Active"))
+            db.commit()
+        tok, _ = issue_session_token("live_fb_co", get_settings().auth_secret_key, 60)
+
         # Starlette TestClient runs BackgroundTasks synchronously before returning
-        res = client.post("/api/feedback", json=payload, headers={"X-User-Role": "compliance_officer"})
+        res = client.post("/api/feedback", json=payload, headers={"Authorization": f"Bearer {tok}"})
         assert res.status_code == 201, f"Expected 201, got {res.status_code}: {res.text}"
 
         # Verify that UnifiedEvaluationRecord was built and persisted by background task

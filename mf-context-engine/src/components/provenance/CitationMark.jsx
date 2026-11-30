@@ -2,6 +2,7 @@ import React from "react";
 import { FileText, ExternalLink, Download } from "lucide-react";
 import Tooltip from "./Tooltip";
 import { PILOT_SOURCE_DISABLED_TEXT, isPilotMode, pilotSafeSourceUrl } from "../../utils/pilotSources";
+import { openAuthenticatedFile } from "../../services/api";
 import "./CitationMark.css";
 
 export default function CitationMark({ citation, marker }) {
@@ -54,7 +55,13 @@ export default function CitationMark({ citation, marker }) {
               href={sourceUrl}
               download={docTitle}
               className="mf-tooltip-link"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (sourceUrl.startsWith("/api/")) {
+                  e.preventDefault();
+                  openAuthenticatedFile(sourceUrl, { download: true, filename: docTitle }).catch(console.error);
+                }
+              }}
               title={`Download ${docTitle} to your local system`}
             >
               Download CSV <Download size={11} strokeWidth={1.75} style={{ verticalAlign: "-1px", marginLeft: 3 }} />
@@ -65,7 +72,13 @@ export default function CitationMark({ citation, marker }) {
               target="_blank"
               rel="noopener noreferrer"
               className="mf-tooltip-link"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (sourceUrl.startsWith("/api/")) {
+                  e.preventDefault();
+                  openAuthenticatedFile(sourceUrl, { download: false, filename: docTitle }).catch(console.error);
+                }
+              }}
               title={`Open ${docTitle}${pageNum ? ` at page ${pageNum}` : ""} in a new tab`}
             >
               Open Document <ExternalLink size={11} strokeWidth={1.75} style={{ verticalAlign: "-1px", marginLeft: 3 }} />

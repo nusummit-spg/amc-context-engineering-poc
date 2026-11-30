@@ -3,6 +3,7 @@ Unit tests for amc-repair-engine package.
 """
 import pytest
 from amc_repair import RepairEngine, RepairConfig, MemoryCacheAdapter, MemoryGraphAdapter
+from amc_repair.schemas import PatchStatus
 
 @pytest.mark.asyncio
 async def test_patch_lifecycle_and_context_healing():
@@ -30,10 +31,19 @@ async def test_patch_lifecycle_and_context_healing():
     pending = await engine.patch_layer.get_all_pending()
     assert len(pending) == 1
 
-    # 2. Run governance batch
+    # 2. Run governance batch (REP-01: no auto-approval; flagged for human review)
     report = await engine.governance.run_batch(dry_run=False)
-    assert report.approved == 1
-    assert report.promoted_to_graph == 1
+    assert report.approved == 0
+    assert report.needs_review == 1
+    assert report.promoted_to_graph == 0
+
+    # 2b. Explicit human approval & publication lifecycle transitions
+    assert await engine.patch_layer.approve_patch(patch.patch_id, actor="reviewer_1") is True
+    assert await engine.patch_layer.transition_patch(patch.patch_id, PatchStatus.STAGED, actor="deploy_svc") is True
+    receipt = {"receipt_id": "rcpt_test_1", "status": "VERIFIED"}
+    assert await engine.patch_layer.transition_patch(patch.patch_id, PatchStatus.VERIFIED, receipt=receipt) is True
+    assert await engine.patch_layer.transition_patch(patch.patch_id, PatchStatus.ACTIVE, receipt=receipt) is True
+    await graph.apply_entity_patch("INF846K01DP5", "TER", "0.82")
 
     # Verify graph updated
     updated_ter = await graph.get_entity_property("INF846K01DP5", "TER")

@@ -31,9 +31,10 @@ class TestTokenVerification:
         """Valid token with correct signature should verify."""
         secret = "test-secret-key"
         
-        # Create token manually
+        # Create token manually (A03: token_type required)
         payload = {
             "sub": "testuser",
+            "token_type": "user",
             "iat": int(time.time()),
             "exp": int(time.time()) + 3600,
             "roles": ["reviewer"]
@@ -177,14 +178,22 @@ class TestRepairUserPermissions:
         assert user.can_promote() is True
     
     def test_service_with_scope_can_promote(self):
-        """Service with patch_promotion scope can promote."""
-        user = RepairUser(
+        """A03: Service with patch_promote scope can promote, and needs patch_approve to approve."""
+        promote_service = RepairUser(
             username="deploy-service",
             is_service=True,
-            roles=["patch_promotion"]
+            roles=["patch_promote"]
         )
-        assert user.can_approve() is True  # Services can approve
-        assert user.can_promote() is True
+        assert promote_service.can_approve() is False
+        assert promote_service.can_promote() is True
+
+        approve_service = RepairUser(
+            username="review-service",
+            is_service=True,
+            roles=["patch_approve"]
+        )
+        assert approve_service.can_approve() is True
+        assert approve_service.can_promote() is False
     
     def test_regular_user_cannot_approve(self):
         """Regular user without reviewer role cannot approve."""

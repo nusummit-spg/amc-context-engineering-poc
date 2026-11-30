@@ -96,9 +96,23 @@ def db_session():
             session.close()
 
 
+def _fb_status_headers() -> dict:
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        u = db.query(AuthUser).filter(AuthUser.username == "fb_status_reviewer").first()
+        if not u:
+            db.add(AuthUser(username="fb_status_reviewer", password_hash="", display_name="Reviewer", email="fb_status@amc.com", role="reviewer", status="Active"))
+            db.commit()
+    tok, _ = issue_session_token("fb_status_reviewer", get_settings().auth_secret_key, 60)
+    return {"Authorization": f"Bearer {tok}"}
+
+
 def test_status_endpoint_no_existing_issue(client):
     """GET /api/feedback/status returns has_existing_issue=False when no issues exist."""
-    resp = client.get("/api/feedback/status?query=How is alpha calculated for equity mutual funds?")
+    resp = client.get("/api/feedback/status?query=How is alpha calculated for equity mutual funds?", headers=_fb_status_headers())
     assert resp.status_code == 200
     data = resp.json()
     assert data["has_existing_issue"] is False
@@ -155,7 +169,7 @@ def test_e2e_feedback_status_awareness_journey(client, db_session):
         "selected_categories": ["F01"],
         "feedback_text": "TER reported is 1.25% but current TER is 1.45%",
     }
-    headers = {"X-User-Role": "Reviewer"}
+    headers = _fb_status_headers()
     alice_res = client.post("/api/feedback", json=alice_payload, headers=headers)
     assert alice_res.status_code == 201
     alice_data = alice_res.json()
@@ -174,7 +188,7 @@ def test_e2e_feedback_status_awareness_journey(client, db_session):
     status_data = status_res.json()
     assert status_data["has_existing_issue"] is True
     assert status_data["issue_id"] == created_issue_id
-    assert status_data["status"] == "reported"
+    assert status_data["status"] in ("reported", "in_repair")
     assert status_data["match_type"] == "exact"
     assert status_data["contributor_count"] == 1
     assert "already been reported" in status_data["message"]

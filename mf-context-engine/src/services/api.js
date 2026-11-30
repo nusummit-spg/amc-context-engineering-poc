@@ -19,64 +19,10 @@ export function getAuthHeaders() {
         if (session?.authedUsername) {
           headers["X-User-ID"] = session.authedUsername;
         }
-        // Include role from session (always set after login)
-        if (session?.userRole) {
-          headers["X-User-Role"] = normalizeRole(session.userRole);
-        }
       }
     } catch {}
-
-    // Fallback: try to get role from active user storage (for backward compatibility)
-    if (!headers["X-User-ID"] || !headers["X-User-Role"]) {
-      try {
-        const activeUser = sessionStorage.getItem("ns_cg_active_user_v1") || localStorage.getItem("ns_cg_active_user_v1");
-        if (activeUser) {
-          const parsedUser = JSON.parse(activeUser);
-          if (typeof parsedUser === "string") {
-            // Old format: just a string username
-            if (!headers["X-User-ID"]) {
-              headers["X-User-ID"] = parsedUser;
-            }
-          } else if (parsedUser?.username) {
-            // New format: object with username and role
-            if (!headers["X-User-ID"]) {
-              headers["X-User-ID"] = parsedUser.username;
-            }
-            if (!headers["X-User-Role"] && parsedUser.role) {
-              headers["X-User-Role"] = normalizeRole(parsedUser.role);
-            }
-          }
-        }
-      } catch {}
-    }
   }
   return headers;
-}
-
-/**
- * Normalize user role string to valid Role enum value
- * Converts display names like "Compliance & Regulatory Officer" to "compliance_officer"
- */
-function normalizeRole(role) {
-  if (!role) return null;
-  const normalized = role.toLowerCase().trim().replace(/[&/\s]+/g, "_");
-  
-  const roleMap = {
-    "compliance_officer": "compliance_officer",
-    "compliance_regulatory_officer": "compliance_officer",
-    "compliance_and_regulatory_officer": "compliance_officer",
-    "reviewer": "reviewer",
-    "resolver": "resolver",
-    "viewer": "viewer",
-    "admin": "admin",
-    // Additional roles from users.json - mapped to appropriate base roles
-    "fund_manager_portfolio_manager": "reviewer",
-    "esg_sustainability_analyst": "reviewer",
-    "sales_distribution_manager": "reviewer",
-    "retail_investor_public_client": "viewer",
-  };
-  
-  return roleMap[normalized] || null;
 }
 
 async function request(endpoint, options = {}) {
@@ -99,7 +45,7 @@ async function request(endpoint, options = {}) {
   try {
     const res = await fetch(url, {
       ...options,
-      headers: options.body instanceof FormData ? undefined : headers,
+      headers: options.body instanceof FormData ? authHeaders : headers,
     });
 
     if (!res.ok) {
@@ -113,7 +59,15 @@ async function request(endpoint, options = {}) {
       throw new Error(`API Error (${res.status}): ${errorDetail || res.statusText}`);
     }
 
-    return await res.json();
+    if (res.status === 204 || res.status === 205) {
+      return null;
+    }
+
+    const rawText = await res.text();
+    if (!rawText || !rawText.trim()) {
+      return null;
+    }
+    return JSON.parse(rawText);
   } catch (err) {
     console.error(`Request failed for ${url}:`, err);
     throw err;
@@ -601,6 +555,13 @@ export async function saveUser(user) {
   });
 }
 
+export async function updateUserProfile(username, payload) {
+  return await request(`/admin/users/${encodeURIComponent(username)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function deleteUser(username) {
   return await request(`/admin/users/${encodeURIComponent(username)}`, {
     method: "DELETE",
@@ -616,8 +577,11 @@ export async function fetchAuditLogs(limit = 30) {
 }
 
 // ── Ingestion Endpoints ────────────────────────────────────────────────────
-export async function runIngestPipeline() {
-  return await request("/admin/ingestion/run", { method: "POST" });
+export async function runIngestPipeline(payload = {}) {
+  return await request("/admin/ingestion/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function checkStaleness() {
@@ -632,7 +596,12 @@ export async function uploadDocument(formData) {
 }
 
 export async function fetchIndexingTasks(limit = 10) {
-  return await request(`/admin/ingestion/tasks?limit=${limit}`, { method: "GET" });
+  try {
+    return await request(`/admin/ingestion/tasks?limit=${limit}`, { method: "GET" });
+  } catch (err) {
+    console.warn("Could not fetch indexing tasks:", err.message || err);
+    return { tasks: [], total: 0 };
+  }
 }
 
 export async function fetchProposedEdges() {
@@ -654,6 +623,82 @@ export async function rejectProposedEdge(edgeId) {
 
 export async function fetchComplianceReport() {
   return await request("/admin/ingestion/compliance-report", { method: "GET" });
+}
+
+// ── Authenticated Document Viewing & Download ──────────────────────────────
+export async function openAuthenticatedFile(url, { download = false, filename = "" } = {}) {
+  if (!url) return;
+  if (/^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const [baseUrl, hashPart] = url.split("#");
+  const authHeaders = getAuthHeaders();
+  const popup = !download ? window.open("", "_blank") : null;
+  if (popup) popup.opener = null;
+  try {
+    const res = await fetch(baseUrl, { method: "GET", headers: authHeaders });
+    if (!res.ok) {
+      if (popup) popup.close();
+      let detail = "";
+      try {
+        const errJson = await res.json();
+        detail = errJson.detail || errJson.message || "";
+      } catch {
+        detail = await res.text().catch(() => "");
+      }
+      throw new Error(`File request failed (${res.status}): ${detail || res.statusText}`);
+    }
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const targetUrl = hashPart ? `${blobUrl}#${hashPart}` : blobUrl;
+    if (download) {
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename || decodeURIComponent(baseUrl.split("/").pop() || "document");
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } else if (popup) {
+      popup.location.href = targetUrl;
+    } else {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    }
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  } catch (err) {
+    if (popup && !popup.closed) popup.close();
+    throw err;
+  }
+}
+
+// ── Compliance & Audit Schema Endpoints ────────────────────────────────────
+export async function fetchFundSchemes() {
+  return await request("/audit-schema/fund-schemes", { method: "GET" });
+}
+
+export async function fetchComplianceScorecard(region = "SEBI") {
+  return await request(`/compliance/scorecard?region=${encodeURIComponent(region)}`, { method: "GET" });
+}
+
+export async function fetchComplianceViolations({ region = "SEBI", status = "detected" } = {}) {
+  const params = new URLSearchParams({ region });
+  if (status && status !== "all") {
+    params.set("status", status);
+  } else {
+    params.set("status", "all");
+  }
+  return await request(`/compliance/violations?${params.toString()}`, { method: "GET" });
+}
+
+export async function runComplianceAudit(region = "SEBI") {
+  return await request(`/compliance/audit?region=${encodeURIComponent(region)}`, { method: "POST" });
+}
+
+export async function resolveComplianceViolation(violationId, resolutionAction) {
+  return await request(`/compliance/violations/${encodeURIComponent(violationId)}/resolve`, {
+    method: "POST",
+    body: JSON.stringify({ resolution_action: resolutionAction }),
+  });
 }
 
 // ── Graph & Sessions ───────────────────────────────────────────────────────

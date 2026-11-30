@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Pin, ChevronUp, ChevronDown, ExternalLink, Download } from "lucide-react";
 import "./ProvenancePanel.css";
 import { PILOT_SOURCE_DISABLED_TEXT, isPilotMode, pilotSafeSourceUrl } from "../../utils/pilotSources";
+import { openAuthenticatedFile } from "../../services/api";
 
 export default function ProvenancePanel({ citations = [], flat = false }) {
   const [panelOpen, setPanelOpen] = useState(true);
@@ -76,6 +77,12 @@ export default function ProvenancePanel({ citations = [], flat = false }) {
                         <a
                           href={row.sourceUrl}
                           download={row.docName}
+                          onClick={(e) => {
+                            if (row.sourceUrl.startsWith("/api/")) {
+                              e.preventDefault();
+                              openAuthenticatedFile(row.sourceUrl, { download: true, filename: row.docName }).catch(console.error);
+                            }
+                          }}
                           className="mf-provenance-doc-link mf-provenance-download-link"
                           title={`Click to download ${row.docName} to your local system`}
                         >
@@ -86,6 +93,12 @@ export default function ProvenancePanel({ citations = [], flat = false }) {
                           href={row.sourceUrl}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={(e) => {
+                            if (row.sourceUrl.startsWith("/api/")) {
+                              e.preventDefault();
+                              openAuthenticatedFile(row.sourceUrl, { download: false, filename: row.docName }).catch(console.error);
+                            }
+                          }}
                           className="mf-provenance-doc-link"
                           title={`Open ${row.docName} in a new tab`}
                         >

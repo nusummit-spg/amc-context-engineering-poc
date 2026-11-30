@@ -112,7 +112,11 @@ export default function InteractiveGraph({ nodes, edges, matchedTexts, sourceInf
                   <div className="og-empty">No specific relationship reason recorded — this node appeared as part of a broader graph pull, not a direct match.</div>
                 ) : (
                   active.reasons.map((r, i) => (
-                    <div className="og-reason" key={i} dangerouslySetInnerHTML={{ __html: r.html }} />
+                    <div className="og-reason" key={i}>
+                      {typeof r.text === "string"
+                        ? r.text
+                        : String(r.html || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()}
+                    </div>
                   ))
                 )}
                 {active.source && (

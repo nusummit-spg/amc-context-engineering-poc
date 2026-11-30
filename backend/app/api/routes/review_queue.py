@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 
 from app.api.deps import CurrentUser, get_current_user
-from app.compliance.security import get_client_role
+from app.compliance.security import require_jwt_roles, resolve_user_role
 from app.db.review_queue_repository import ReviewQueueRepository, get_review_queue_repo
 from app.models.compliance_models import Role
 from app.models.review_queue import (
@@ -59,45 +59,14 @@ CAN_MANAGE = [Role.COMPLIANCE_OFFICER, Role.ADMIN]
 
 
 def _role_guard(allowed: List[Role]):
-    """Build a FastAPI dependency that enforces role membership with mandatory authentication.
-
-    Args:
-        allowed (List[Role]): The allowed.
-
-    Returns:
-        Result of the operation.
-    """
-    def guard(
-        current_user: CurrentUser,
-        current_role: Role = Depends(get_client_role),
-    ) -> Role:
-        """Guard.
-
-        Args:
-            current_user (CurrentUser): Authenticated user context.
-            current_role (Role): The current role.
-
-        Returns:
-            Role: Resulting Role instance.
-        """
-        # Map user's actual role from authenticated token identity
-        user_role = current_role
-        role_lower = (current_user.role or "").lower()
-        if "admin" in role_lower:
-            user_role = Role.ADMIN
-        elif "compliance" in role_lower or "regulatory" in role_lower:
-            user_role = Role.COMPLIANCE_OFFICER
-        elif "review" in role_lower:
-            user_role = Role.REVIEWER
-        elif "resolv" in role_lower:
-            user_role = Role.RESOLVER
-
-        if user_role not in allowed and current_role not in allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied. Requires one of roles: {[r.value for r in allowed]}",
-            )
-        return user_role
+    """Build a FastAPI dependency that enforces JWT role membership cleanly."""
+    def guard(current_user: CurrentUser) -> Role:
+        """Validate user's role strictly from their verified JWT session."""
+        return require_jwt_roles(
+            current_user,
+            allowed,
+            detail=f"Access denied. Requires one of roles: {[r.value for r in allowed]}",
+        )
 
     return guard
 

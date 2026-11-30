@@ -461,6 +461,23 @@ class SchemeAggregationService:
             )
             res = self.executor.execute(plan)
 
+            if not getattr(res, "success", True):
+                err_code = getattr(res, "error_code", "EXECUTION_ERROR")
+                err_msg = getattr(res, "error_message", "Aggregation query blocked or failed.")
+                logger.warning("Top AMCs aggregation failed/blocked (%s): %s", err_code, err_msg)
+                return AMCAggregationResponse(
+                    query="Top AMCs by AUM",
+                    query_intent="amc_ranking",
+                    generated_at=datetime.utcnow().isoformat() + "Z",
+                    data_period="January - March 2026",
+                    amc_rankings=[],
+                    total_unique_amcs=0,
+                    interpretation_guide=err_msg,
+                    policy_blocked=(err_code == "METRIC_POLICY_BLOCKED"),
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+
             amc_metrics: List[AMCAggregationMetrics] = []
             for idx, row in enumerate(res.rows, 1):
                 amc_metrics.append(

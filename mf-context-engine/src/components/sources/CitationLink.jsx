@@ -1,6 +1,7 @@
 import React from "react";
-import { Download, ExternalLink } from "lucide-react";
+import { Download } from "lucide-react";
 import { PILOT_SOURCE_DISABLED_TEXT, isPilotMode, pilotSafeSourceUrl } from "../../utils/pilotSources";
+import { openAuthenticatedFile } from "../../services/api";
 
 /**
  * Renders a source citation entry as a clickable PDF link or CSV download link.
@@ -34,6 +35,15 @@ export default function CitationLink({ index, title, url, page }) {
     );
   }
 
+  const handleFileClick = (e) => {
+    if (effectiveUrl.startsWith("/api/")) {
+      e.preventDefault();
+      openAuthenticatedFile(effectiveUrl, { download: isCsv, filename: displayTitle }).catch((err) => {
+        console.error("Failed to open cited document:", err);
+      });
+    }
+  };
+
   if (isCsv) {
     return (
       <div className="cg-citation-item">
@@ -42,6 +52,7 @@ export default function CitationLink({ index, title, url, page }) {
           className="cg-citation-link cg-citation-download"
           href={effectiveUrl}
           download={displayTitle}
+          onClick={handleFileClick}
           title={`Click to download ${displayTitle} to your local system`}
         >
           {displayTitle}
@@ -59,6 +70,7 @@ export default function CitationLink({ index, title, url, page }) {
         href={effectiveUrl}
         target="_blank"
         rel="noopener noreferrer"
+        onClick={handleFileClick}
         title={`Open ${displayTitle}${page ? ` at page ${page}` : ""} in a new tab`}
       >
         {displayTitle}

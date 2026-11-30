@@ -8,6 +8,7 @@ import Button from "../../components/widgets/Button";
 import Alert from "../../components/widgets/Alert";
 import CodeBlock from "../../components/widgets/CodeBlock";
 import { useToast } from "../../components/widgets/Toast";
+import { runComplianceAudit } from "../../services/api";
 
 const BENCHMARK_TABLE = [
   {
@@ -60,23 +61,44 @@ export default function MultiRegionPage() {
   const [auditResult, setAuditResult] = useState(null);
   const pushToast = useToast();
 
-  const handleRunGlobalAudit = () => {
+  const handleRunGlobalAudit = async () => {
     setIsAuditing(true);
-    setTimeout(() => {
-      setIsAuditing(false);
+    const t0 = performance.now();
+    try {
+      const regions = ["SEBI", "SEC", "ESMA"];
+      const responses = await Promise.all(regions.map((reg) => runComplianceAudit(reg)));
+      const elapsedMs = Math.round(performance.now() - t0);
+      const totalRules = responses.reduce((acc, r) => acc + (r?.total_rules_evaluated || 0), 0);
+      const totalViolations = responses.reduce((acc, r) => acc + (r?.total_violations || 0), 0);
+      const harmonizedScore =
+        totalRules > 0
+          ? `${(((totalRules - totalViolations) / totalRules) * 100).toFixed(1)}%`
+          : "100.0%";
+      const regionalFindings = {};
+      regions.forEach((reg, idx) => {
+        const r = responses[idx] || {};
+        const breaches = r.total_violations || 0;
+        regionalFindings[reg] = {
+          status: breaches === 0 ? "COMPLIANT" : "NON_COMPLIANT",
+          breaches,
+          rules_evaluated: r.total_rules_evaluated || 0,
+          audit_id: r.audit_id || null,
+        };
+      });
       setAuditResult({
-        fund_id: "GLOBAL_EQUITY_001",
-        jurisdictions_evaluated: ["SEBI", "SEC", "ESMA"],
-        total_rules_evaluated: 140,
-        overall_harmonized_score: "88.2%",
-        regional_findings: {
-          SEBI: { status: "COMPLIANT", breaches: 0 },
-          SEC: { status: "NON_COMPLIANT", breaches: 1, detail: "Single holding 8.5% exceeds 5.0% SEC limit" },
-          ESMA: { status: "COMPLIANT", breaches: 0, detail: "Complies with 10% UCITS cap" },
-        },
+        fund_id: globalFund.split(" ")[0],
+        jurisdictions_evaluated: regions,
+        total_rules_evaluated: totalRules,
+        elapsed_ms: elapsedMs,
+        overall_harmonized_score: harmonizedScore,
+        regional_findings: regionalFindings,
       });
       pushToast("Global 3-Jurisdiction Audit Completed!");
-    }, 600);
+    } catch (err) {
+      pushToast(`Global audit failed: ${err?.message || "Backend error"}`, "error");
+    } finally {
+      setIsAuditing(false);
+    }
   };
 
   return (
@@ -158,7 +180,8 @@ export default function MultiRegionPage() {
       {auditResult && (
         <div style={{ marginTop: "1.2rem" }}>
           <Alert type="success">
-            Global Audit Completed! Evaluated 140 rules across 3 jurisdictions in 48ms.
+            Global Audit Completed! Evaluated {auditResult.total_rules_evaluated} rules across{" "}
+            {auditResult.jurisdictions_evaluated.length} jurisdictions in {auditResult.elapsed_ms}ms.
           </Alert>
           <div style={{ marginTop: "0.8rem" }}>
             <CodeBlock code={JSON.stringify(auditResult, null, 2)} />

@@ -8,7 +8,7 @@ import Divider from "../../components/widgets/Divider";
 import DataFrame from "../../components/widgets/DataFrame";
 import BarChart from "../../components/widgets/BarChart";
 import Alert from "../../components/widgets/Alert";
-import { API_BASE } from "../../services/api";
+import { fetchComplianceViolations } from "../../services/api";
 
 const SAMPLE_VIOLATIONS = [
   {
@@ -75,14 +75,10 @@ export default function ViolationsPage() {
   useEffect(() => {
     async function fetchViolations() {
       try {
-        const url = `${API_BASE}/compliance/violations?region=${region}${statusFilter !== "all" ? `&status=${statusFilter}` : ""}`;
-        const res = await fetch(url);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 0) {
-            setViolations(data);
-            return;
-          }
+        const data = await fetchComplianceViolations({ region, status: statusFilter });
+        if (Array.isArray(data)) {
+          setViolations(data);
+          return;
         }
       } catch {}
       // fallback

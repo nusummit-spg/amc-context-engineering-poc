@@ -43,14 +43,26 @@ def app_instance(mock_container):
 @pytest.mark.asyncio
 async def test_concurrent_scorecard_requests_sla(app_instance):
     """Simulate 15 concurrent users requesting scorecards simultaneously."""
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.core.database import SessionLocal
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        if not db.query(AuthUser).filter(AuthUser.username == "comp_load_user").first():
+            db.add(AuthUser(username="comp_load_user", password_hash="", display_name="Load User", email="comp_load@amc.com", role="compliance_officer", status="Active"))
+            db.commit()
+    token, _ = issue_session_token("comp_load_user", get_settings().auth_secret_key, 60)
+    headers = {"Authorization": f"Bearer {token}"}
+
     transport = ASGITransport(app=app_instance)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # Initial request to prime cache
-        await client.get("/api/compliance/scorecard?region=SEBI")
+        await client.get("/api/compliance/scorecard?region=SEBI", headers=headers)
 
         start = time.perf_counter()
         tasks = [
-            client.get("/api/compliance/scorecard?region=SEBI")
+            client.get("/api/compliance/scorecard?region=SEBI", headers=headers)
             for _ in range(15)
         ]
         responses = await asyncio.gather(*tasks)

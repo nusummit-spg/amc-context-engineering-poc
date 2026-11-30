@@ -20,10 +20,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from pydantic import BaseModel, Field
 
 
-from app.api.deps import Container, get_container, OptionalCurrentUser
+from app.api.deps import Container, CurrentUser, get_container, get_current_user
 from app.compliance.audit_integration import log_resolution_audit, store_agent_metrics
 from app.compliance.escalation_engine import EscalationEngine
-from app.compliance.security import get_client_role, limit_requests, require_roles
+from app.compliance.security import limit_requests
 from app.models.compliance_models import (
     AggregatedAgentMetrics,
     AuditReportResponse,
@@ -86,8 +86,8 @@ class MultiAgentAuditRequest(BaseModel):
 @limit_requests(max_requests=100, window_seconds=60)
 async def run_compliance_audit(
     request: Request,
+    current_user: CurrentUser,
     region: RegionEnum = Query(RegionEnum.SEBI, description="Regulatory jurisdiction: SEBI, SEC, ESMA"),
-    current_user: OptionalCurrentUser = None,
     container: Container = Depends(get_container),
 ):
     """Trigger automated compliance audit across all registered funds in region.
@@ -150,10 +150,11 @@ async def run_compliance_audit(
 @limit_requests(max_requests=100, window_seconds=60)
 async def get_violations(
     request: Request,
+    current_user: CurrentUser,
     region: RegionEnum = Query(RegionEnum.SEBI),
     severity: Optional[SeverityEnum] = Query(None, description="Filter by severity"),
     fund_id: Optional[str] = Query(None, description="Filter by specific fund ID"),
-    status: Optional[ViolationStatusEnum] = Query(ViolationStatusEnum.DETECTED),
+    status: Optional[str] = Query(None, description="Filter by status ('detected', 'reviewed', 'remediated', or 'all')"),
     limit: int = Query(100, le=10000),
     container: Container = Depends(get_container),
 ):
@@ -164,7 +165,7 @@ async def get_violations(
         region (RegionEnum): The region.
         severity (Optional[SeverityEnum]): The severity.
         fund_id (Optional[str]): Unique identifier of the fund.
-        status (Optional[ViolationStatusEnum]): Target status value.
+        status (Optional[str]): Target status value or 'all' for unfiltered results.
         limit (int): Maximum number of records to return.
         container (Container): Dependency injection container providing application services.
 
@@ -176,11 +177,21 @@ async def get_violations(
         from app.compliance.violation_detector import ViolationDetector
         detector = ViolationDetector(container.graph, getattr(container, "rules_engine", None))
 
+    status_filter: Optional[str] = None
+    if status and status.strip().lower() != "all":
+        try:
+            status_filter = ViolationStatusEnum(status.strip().lower()).value
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid status '{status}'. Must be one of: {[s.value for s in ViolationStatusEnum]} or 'all'.",
+            )
+
     violations = await detector.get_violations(
         region=region.value,
         severity=severity.value if severity else None,
         fund_id=fund_id,
-        status=status.value if status else None,
+        status=status_filter,
         limit=limit,
     )
 
@@ -210,6 +221,7 @@ async def get_violations(
 async def get_fund_violations(
     fund_id: str,
     request: Request,
+    current_user: CurrentUser,
     container: Container = Depends(get_container),
 ):
     """Get all violations for a specific fund scheme.
@@ -251,26 +263,37 @@ async def get_fund_violations(
 
 @router.post("/violations/{violation_id}/resolve")
 @limit_requests(max_requests=10, window_seconds=60)
-@require_roles([Role.RESOLVER, Role.ADMIN])
 async def resolve_violation(
     violation_id: str,
     req: ResolveViolationRequest,
     request: Request,
-    current_role: Role = Depends(get_client_role),
+    current_user: CurrentUser,
     container: Container = Depends(get_container),
 ):
-    """Mark a violation as remediated with RBAC enforcement and audit trail logging.
+    """Mark a violation as remediated with JWT RBAC enforcement and audit trail logging.
 
     Args:
         violation_id (str): Unique identifier of the violation.
-        req (ResolveViolationRequest): The req.
+        req (ResolveViolationRequest): Resolution payload.
         request (Request): FastAPI request instance.
-        current_role (Role): The current role.
+        current_user (CurrentUser): Verified authenticated user from JWT.
         container (Container): Dependency injection container providing application services.
 
     Returns:
         Result of the operation.
     """
+    role_raw = (current_user.role or "").lower().strip().replace(" ", "_").replace("&", "_")
+    allowed = (
+        "admin" in role_raw
+        or "compliance" in role_raw
+        or "resolver" in role_raw
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Insufficient permissions: role '{current_user.role}' cannot resolve compliance violations.",
+        )
+
     detector = getattr(container, "violation_detector", None)
     if not detector:
         from app.compliance.violation_detector import ViolationDetector
@@ -285,7 +308,7 @@ async def resolve_violation(
     await log_resolution_audit(
         violation_id=violation_id,
         action=req.resolution_action,
-        user_id=f"user_{current_role.value}",
+        user_id=current_user.username,
         graph_client=container.graph,
     )
 
@@ -296,8 +319,8 @@ async def resolve_violation(
 @limit_requests(max_requests=100, window_seconds=60)
 async def get_compliance_scorecard(
     request: Request,
+    current_user: CurrentUser,
     region: RegionEnum = Query(RegionEnum.SEBI),
-    current_user: OptionalCurrentUser = None,
     container: Container = Depends(get_container),
 ):
     """Get real-time AMC compliance scorecard with 60-second in-memory caching for <500ms SLA.
@@ -337,7 +360,7 @@ async def get_compliance_scorecard(
     )
 
 
-@router.get("/agents/metrics", response_model=AggregatedAgentMetrics)
+@router.get("/agents/metrics", response_model=AggregatedAgentMetrics, dependencies=[Depends(get_current_user)])
 @limit_requests(max_requests=100, window_seconds=60)
 async def get_agent_metrics(
     request: Request,
@@ -505,7 +528,7 @@ async def get_prometheus_metrics(
 
 
 
-@router.get("/audit-report", response_model=AuditReportResponse)
+@router.get("/audit-report", response_model=AuditReportResponse, dependencies=[Depends(get_current_user)])
 @limit_requests(max_requests=50, window_seconds=60)
 async def generate_audit_report(
     request: Request,
@@ -586,7 +609,7 @@ async def generate_audit_report(
     )
 
 
-@router.post("/batch-audit")
+@router.post("/batch-audit", dependencies=[Depends(get_current_user)])
 @limit_requests(max_requests=20, window_seconds=60)
 async def run_batch_audit(
     req: AuditBatchRequest,
@@ -616,7 +639,7 @@ async def run_batch_audit(
     return res
 
 
-@router.post("/load-rules")
+@router.post("/load-rules", dependencies=[Depends(get_current_user)])
 async def load_rules(
     container: Container = Depends(get_container),
 ):
@@ -638,7 +661,7 @@ async def load_rules(
     return {"status": "success", "rules_loaded": count}
 
 
-@router.post("/agents/audit")
+@router.post("/agents/audit", dependencies=[Depends(get_current_user)])
 async def run_multi_agent_audit(
     req: MultiAgentAuditRequest,
     container: Container = Depends(get_container),
@@ -667,7 +690,7 @@ async def run_multi_agent_audit(
 
 
 
-@router.get("/export/violations-csv")
+@router.get("/export/violations-csv", dependencies=[Depends(get_current_user)])
 @limit_requests(max_requests=50, window_seconds=60)
 async def export_violations_csv(
     request: Request,
@@ -735,7 +758,7 @@ async def export_violations_csv(
     )
 
 
-@router.get("/fund/{fund_id}")
+@router.get("/fund/{fund_id}", dependencies=[Depends(get_current_user)])
 @limit_requests(max_requests=100, window_seconds=60)
 async def get_fund_details(
     fund_id: str,
@@ -791,7 +814,7 @@ async def get_fund_details(
     }
 
 
-@router.get("/rules/{rule_id}/violations")
+@router.get("/rules/{rule_id}/violations", dependencies=[Depends(get_current_user)])
 @limit_requests(max_requests=100, window_seconds=60)
 async def get_rule_violations(
     rule_id: str,
@@ -843,7 +866,7 @@ async def get_rule_violations(
     }
 
 
-@router.get("/status")
+@router.get("/status", dependencies=[Depends(get_current_user)])
 async def get_compliance_status(
     request: Request,
     container: Container = Depends(get_container),
@@ -899,7 +922,7 @@ async def get_compliance_status(
 # Phase 1 Foundation Layer Compliance Endpoints
 # =============================================================================
 
-@router.get("/rules/{rule_id}/regulatory-metadata", response_model=RegulatoryMetadata)
+@router.get("/rules/{rule_id}/regulatory-metadata", response_model=RegulatoryMetadata, dependencies=[Depends(get_current_user)])
 async def get_rule_regulatory_metadata(rule_id: str):
     """Fetch comprehensive RegulatoryMetadata for a specific compliance Rule ID.
     Links the rule directly to SEBI/SEC/ESMA statutory requirements and circular URLs.
@@ -920,7 +943,7 @@ async def get_rule_regulatory_metadata(rule_id: str):
     return meta
 
 
-@router.get("/funds")
+@router.get("/funds", dependencies=[Depends(get_current_user)])
 async def list_compliance_funds(region: Optional[str] = None):
     """List fund schemes from data.db with scheme metadata and AUM.
 
@@ -956,7 +979,7 @@ async def list_compliance_funds(region: Optional[str] = None):
         db.close()
 
 
-@router.get("/funds/{fund_id}/audit-metadata", response_model=FundAuditMetadata)
+@router.get("/funds/{fund_id}/audit-metadata", response_model=FundAuditMetadata, dependencies=[Depends(get_current_user)])
 async def get_fund_audit_metadata(fund_id: str):
     """Fetch FundAuditMetadata for AMC compliance segmentation, AUM, TER, and manager experience.
 
@@ -976,7 +999,7 @@ async def get_fund_audit_metadata(fund_id: str):
     return meta
 
 
-@router.get("/violations/{violation_id}/remediation-metrics", response_model=RemediationMetrics)
+@router.get("/violations/{violation_id}/remediation-metrics", response_model=RemediationMetrics, dependencies=[Depends(get_current_user)])
 async def get_violation_remediation_metrics(violation_id: str):
     """Fetch RemediationMetrics and SLA tracking data for a specific ComplianceViolation.
 
@@ -996,7 +1019,7 @@ async def get_violation_remediation_metrics(violation_id: str):
     return metrics
 
 
-@router.get("/remediation-sla-report", response_model=Dict[str, Any])
+@router.get("/remediation-sla-report", response_model=Dict[str, Any], dependencies=[Depends(get_current_user)])
 async def get_remediation_sla_report(
     period: str = Query(default="2024-09", description="Reporting period (e.g. 2024-09)")
 ):
@@ -1012,7 +1035,7 @@ async def get_remediation_sla_report(
     return store.generate_sla_report(period=period)
 
 
-@router.get("/violations/filter", response_model=Dict[str, Any])
+@router.get("/violations/filter", response_model=Dict[str, Any], dependencies=[Depends(get_current_user)])
 async def filter_compliance_violations(
     root_cause_category: Optional[str] = Query(default=None, description="Root cause category filter"),
     severity: Optional[SeverityEnum] = Query(default=None, description="Severity filter"),
@@ -1084,7 +1107,7 @@ async def filter_compliance_violations(
 # Phase 2 Analysis Layer Endpoints
 # =============================================================================
 
-@router.get("/violations/{violation_id}/root-cause", response_model=RootCauseAnalysis)
+@router.get("/violations/{violation_id}/root-cause", response_model=RootCauseAnalysis, dependencies=[Depends(get_current_user)])
 async def get_violation_root_cause(violation_id: str):
     """Fetch Root Cause Analysis (RCA) details for a specific compliance violation.
     Identifies systemic vs isolated nature, primary category, and preventability score.
@@ -1105,7 +1128,7 @@ async def get_violation_root_cause(violation_id: str):
     return rca
 
 
-@router.post("/violations/{violation_id}/root-cause", response_model=RootCauseAnalysis, status_code=201)
+@router.post("/violations/{violation_id}/root-cause", response_model=RootCauseAnalysis, status_code=201, dependencies=[Depends(get_current_user)])
 async def create_or_update_root_cause(violation_id: str, rca_in: RootCauseAnalysis):
     """Record or update root cause analysis findings for an investigated violation.
 
@@ -1122,7 +1145,7 @@ async def create_or_update_root_cause(violation_id: str, rca_in: RootCauseAnalys
     return store.record_root_cause_analysis(rca_in)
 
 
-@router.get("/violation-clusters", response_model=List[ViolationCluster])
+@router.get("/violation-clusters", response_model=List[ViolationCluster], dependencies=[Depends(get_current_user)])
 async def list_violation_clusters(
     amc_id: Optional[str] = Query(None, description="Filter by AMC ID"),
     severity: Optional[str] = Query(None, description="Filter by severity level: CRITICAL, HIGH, MEDIUM, LOW"),
@@ -1140,7 +1163,7 @@ async def list_violation_clusters(
     return store.get_violation_clusters(amc_id=amc_id, severity=severity)
 
 
-@router.get("/violation-clusters/{cluster_id}", response_model=ViolationCluster)
+@router.get("/violation-clusters/{cluster_id}", response_model=ViolationCluster, dependencies=[Depends(get_current_user)])
 async def get_violation_cluster_details(cluster_id: str):
     """Retrieve detailed grouping for a specific violation cluster.
 
@@ -1160,7 +1183,7 @@ async def get_violation_cluster_details(cluster_id: str):
     return cluster
 
 
-@router.post("/violation-clusters", response_model=ViolationCluster, status_code=201)
+@router.post("/violation-clusters", response_model=ViolationCluster, status_code=201, dependencies=[Depends(get_current_user)])
 async def create_violation_cluster(cluster_in: ViolationCluster):
     """Register a new systemic violation cluster grouping correlated violations.
 
@@ -1174,7 +1197,7 @@ async def create_violation_cluster(cluster_in: ViolationCluster):
     return store.record_violation_cluster(cluster_in)
 
 
-@router.get("/amc/{amc_id}/family-analysis", response_model=FundFamilyAnalysis)
+@router.get("/amc/{amc_id}/family-analysis", response_model=FundFamilyAnalysis, dependencies=[Depends(get_current_user)])
 async def get_amc_family_analysis(amc_id: str):
     """Fetch AMC-level fund family compliance analysis, cross-fund correlation, and systemic risk flag.
 
@@ -1192,7 +1215,7 @@ async def get_amc_family_analysis(amc_id: str):
     return analysis
 
 
-@router.post("/amc/{amc_id}/family-analysis/run", response_model=FundFamilyAnalysis)
+@router.post("/amc/{amc_id}/family-analysis/run", response_model=FundFamilyAnalysis, dependencies=[Depends(get_current_user)])
 async def run_amc_family_analysis(amc_id: str):
     """Trigger live cross-fund correlation and manager accountability analysis across an AMC fund family.
 
@@ -1206,7 +1229,7 @@ async def run_amc_family_analysis(amc_id: str):
     return store.run_fund_family_analysis(amc_id)
 
 
-@router.get("/evidence/{evidence_id}", response_model=EvidenceMetadata)
+@router.get("/evidence/{evidence_id}", response_model=EvidenceMetadata, dependencies=[Depends(get_current_user)])
 async def get_evidence_metadata_record(evidence_id: str):
     """Retrieve cryptographic evidence metadata and chain of custody for a document or filing.
 
@@ -1226,7 +1249,7 @@ async def get_evidence_metadata_record(evidence_id: str):
     return meta
 
 
-@router.post("/evidence", response_model=EvidenceMetadata, status_code=201)
+@router.post("/evidence", response_model=EvidenceMetadata, status_code=201, dependencies=[Depends(get_current_user)])
 async def record_evidence_metadata_record(evidence_in: EvidenceMetadata):
     """Register tamper-evident document hash and custodial sign-off for audit defense.
 
@@ -1244,7 +1267,7 @@ async def record_evidence_metadata_record(evidence_in: EvidenceMetadata):
 # Phase 3 Dashboard Layer Endpoints
 # =============================================================================
 
-@router.get("/dashboard/kpis", response_model=ComplianceDashboardKPIs)
+@router.get("/dashboard/kpis", response_model=ComplianceDashboardKPIs, dependencies=[Depends(get_current_user)])
 async def get_compliance_dashboard_kpis(
     reporting_date: Optional[str] = Query(None, description="Date of KPI snapshot (YYYY-MM-DD)")
 ):
@@ -1260,7 +1283,7 @@ async def get_compliance_dashboard_kpis(
     return store.get_dashboard_kpis(reporting_date=reporting_date)
 
 
-@router.post("/dashboard/kpis/refresh", response_model=ComplianceDashboardKPIs)
+@router.post("/dashboard/kpis/refresh", response_model=ComplianceDashboardKPIs, dependencies=[Depends(get_current_user)])
 async def refresh_compliance_dashboard_kpis():
     """Trigger live on-demand recalculation of executive Compliance Dashboard KPIs.
 
@@ -1271,7 +1294,7 @@ async def refresh_compliance_dashboard_kpis():
     return store.generate_live_dashboard_kpis()
 
 
-@router.get("/dashboard/realtime-monitoring", response_model=RealTimeMonitoringMetrics)
+@router.get("/dashboard/realtime-monitoring", response_model=RealTimeMonitoringMetrics, dependencies=[Depends(get_current_user)])
 async def get_realtime_compliance_monitoring():
     """Retrieve live intra-day compliance engine monitoring metrics: detections, QPS, uptime, and latency.
 
@@ -1282,7 +1305,7 @@ async def get_realtime_compliance_monitoring():
     return store.get_realtime_monitoring_metrics()
 
 
-@router.get("/audit-trail/access-logs", response_model=List[AuditTrailAccessMetrics])
+@router.get("/audit-trail/access-logs", response_model=List[AuditTrailAccessMetrics], dependencies=[Depends(get_current_user)])
 async def list_audit_trail_access_logs(
     limit: int = Query(default=50, ge=1, le=500, description="Max access logs to retrieve"),
     user_id: Optional[str] = Query(None, description="Filter access logs by user ID"),
@@ -1300,7 +1323,7 @@ async def list_audit_trail_access_logs(
     return store.get_audit_trail_access_metrics(limit=limit, user_id=user_id)
 
 
-@router.post("/audit-trail/access-logs", response_model=AuditTrailAccessMetrics, status_code=201)
+@router.post("/audit-trail/access-logs", response_model=AuditTrailAccessMetrics, status_code=201, dependencies=[Depends(get_current_user)])
 async def log_audit_trail_access_event(log_entry: AuditTrailAccessMetrics):
     """Record and cryptographically verify an access event to sensitive compliance and audit data.
 
@@ -1314,8 +1337,8 @@ async def log_audit_trail_access_event(log_entry: AuditTrailAccessMetrics):
     return store.log_audit_access(log_entry)
 
 
-@router.get("/audit-trail/verify-integrity")
-@router.get("/audit-trail/verify")
+@router.get("/audit-trail/verify-integrity", dependencies=[Depends(get_current_user)])
+@router.get("/audit-trail/verify", dependencies=[Depends(get_current_user)])
 async def verify_audit_trail_integrity():
     """Cryptographically verify the SHA-256 hash chain of the audit trail to guarantee zero tampering.
 
@@ -1326,7 +1349,7 @@ async def verify_audit_trail_integrity():
     return store.verify_audit_trail_integrity()
 
 
-@router.post("/sync-neo4j")
+@router.post("/sync-neo4j", dependencies=[Depends(get_current_user)])
 async def sync_metrics_to_neo4j():
     """Asynchronously persist in-memory compliance metrics and graph relationships to Neo4j database.
 
@@ -1351,7 +1374,7 @@ class RemediationUpdateIn(BaseModel):
     remediation_cost_hours: Optional[float] = Field(None, description="Expended person hours")
 
 
-@router.post("/remediations", response_model=RemediationMetrics, status_code=201)
+@router.post("/remediations", response_model=RemediationMetrics, status_code=201, dependencies=[Depends(get_current_user)])
 async def record_new_remediation(remediation_in: RemediationMetrics):
     """Register a new remediation metrics tracking record for a compliance violation.
 
@@ -1365,7 +1388,7 @@ async def record_new_remediation(remediation_in: RemediationMetrics):
     return store.record_remediation(remediation_in)
 
 
-@router.patch("/violations/{violation_id}/remediation", response_model=RemediationMetrics)
+@router.patch("/violations/{violation_id}/remediation", response_model=RemediationMetrics, dependencies=[Depends(get_current_user)])
 async def update_violation_remediation(
     violation_id: str,
     update_in: RemediationUpdateIn
@@ -1389,7 +1412,7 @@ async def update_violation_remediation(
     return updated
 
 
-@router.get("/export")
+@router.get("/export", dependencies=[Depends(get_current_user)])
 async def export_compliance_data(
     report_type: str = Query(default="sla", description="Report type: 'sla', 'audit', 'kpis'"),
     format: str = Query(default="csv", description="Export format: 'csv'")
@@ -1424,7 +1447,7 @@ class ResolveAlertIn(BaseModel):
     resolution_notes: str = Field(..., min_length=3, description="Resolution commentary")
 
 
-@router.get("/alerts", response_model=List[ComplianceAlert])
+@router.get("/alerts", response_model=List[ComplianceAlert], dependencies=[Depends(get_current_user)])
 async def list_compliance_alerts(
     status: Optional[str] = Query(None, description="Filter by status: ACTIVE, ACKNOWLEDGED, SUPPRESSED, RESOLVED"),
     severity: Optional[str] = Query(None, description="Filter by severity: CRITICAL, HIGH, MEDIUM, LOW"),
@@ -1444,7 +1467,7 @@ async def list_compliance_alerts(
     return store.get_alerts(status=status, severity=severity, limit=limit)
 
 
-@router.post("/alerts/evaluate-breaches", response_model=List[ComplianceAlert])
+@router.post("/alerts/evaluate-breaches", response_model=List[ComplianceAlert], dependencies=[Depends(get_current_user)])
 async def evaluate_sla_breaches():
     """Trigger real-time SLA breach detection scan across active remediations.
     Applies multi-tier escalation (L1/L2/L3) and 15-minute suppression window.
@@ -1456,7 +1479,7 @@ async def evaluate_sla_breaches():
     return store.detect_sla_breaches_and_generate_alerts()
 
 
-@router.post("/alerts/{alert_id}/acknowledge", response_model=ComplianceAlert)
+@router.post("/alerts/{alert_id}/acknowledge", response_model=ComplianceAlert, dependencies=[Depends(get_current_user)])
 async def acknowledge_compliance_alert(
     alert_id: str,
     payload: AcknowledgeAlertIn
@@ -1477,7 +1500,7 @@ async def acknowledge_compliance_alert(
     return alert
 
 
-@router.post("/alerts/{alert_id}/resolve", response_model=ComplianceAlert)
+@router.post("/alerts/{alert_id}/resolve", response_model=ComplianceAlert, dependencies=[Depends(get_current_user)])
 async def resolve_compliance_alert(
     alert_id: str,
     payload: ResolveAlertIn
@@ -1502,7 +1525,7 @@ async def resolve_compliance_alert(
     return alert
 
 
-@router.get("/audit-trail/verify-signature")
+@router.get("/audit-trail/verify-signature", dependencies=[Depends(get_current_user)])
 async def verify_audit_trail_rsa_signatures():
     """Verify bank-grade RSA-2048 digital signatures across all audit log blocks.
     Confirms statutory non-repudiation and detects tampering.
@@ -1514,7 +1537,7 @@ async def verify_audit_trail_rsa_signatures():
     return store.verify_audit_trail_signatures()
 
 
-@router.get("/dlq")
+@router.get("/dlq", dependencies=[Depends(get_current_user)])
 async def get_dead_letter_queue(
     limit: int = Query(default=50, ge=1, le=100)
 ):
@@ -1530,7 +1553,7 @@ async def get_dead_letter_queue(
     return store.get_dlq(limit=limit)
 
 
-@router.post("/dlq/replay")
+@router.post("/dlq/replay", dependencies=[Depends(get_current_user)])
 async def replay_dead_letter_queue():
     """Trigger retry replay of failed persistence records in DLQ to Neo4j.
 
@@ -1540,7 +1563,7 @@ async def replay_dead_letter_queue():
     store = get_metrics_store()
     return await store.replay_dlq()
 
-@router.post("/alerts/dispatch")
+@router.post("/alerts/dispatch", dependencies=[Depends(get_current_user)])
 
 async def dispatch_active_alerts():
     """Trigger multi-channel dispatch (webhook, Slack, audit log) for active alerts.

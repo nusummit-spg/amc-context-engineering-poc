@@ -54,6 +54,7 @@ class SupersessionEdge:
     rejected_at: Optional[str] = None
     rejection_reason: Optional[str] = None
     status: str = "pending"  # pending, confirmed, rejected
+    proposed_by: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """To dict.
@@ -75,6 +76,7 @@ class SupersessionEdge:
             "rejected_at": self.rejected_at,
             "rejection_reason": self.rejection_reason,
             "status": self.status,
+            "proposed_by": self.proposed_by,
         }
 
 
@@ -120,7 +122,8 @@ class SupersessionManager:
         old_title: str,
         new_title: str,
         confidence: float = 0.9,
-        reason: str = "title_parsing"
+        reason: str = "title_parsing",
+        proposed_by: Optional[str] = None,
     ) -> SupersessionEdge:
         """
         Propose a new supersession edge.
@@ -132,6 +135,7 @@ class SupersessionManager:
             new_title: title of new document
             confidence: confidence score (0.0-1.0)
             reason: how the supersession was detected
+            proposed_by: optional username of proposer for four-eyes checks
             
         Returns:
             SupersessionEdge object
@@ -146,7 +150,8 @@ class SupersessionManager:
             confidence=confidence,
             reason=reason,
             detected_at=datetime.now(timezone.utc).isoformat(),
-            status="pending"
+            status="pending",
+            proposed_by=proposed_by,
         )
         
         self.edges[edge_id] = edge
@@ -386,6 +391,7 @@ def get_pending_proposed_edges() -> List[Dict[str, Any]]:
             "target": e.target_title[:50],
             "confidence": e.confidence,
             "reason": e.reason,
+            "proposed_by": e.proposed_by,
         }
         for e in pending
     ]

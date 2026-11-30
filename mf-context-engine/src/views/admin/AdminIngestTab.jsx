@@ -53,45 +53,51 @@ function downloadText(filename, text, mime) {
 import {
   runIngestPipeline,
   checkStaleness,
+  uploadDocument,
   fetchIndexingTasks,
   confirmProposedEdge,
   rejectProposedEdge,
 } from "../../services/api";
 
+function renderBoldText(text) {
+  const cleaned = String(text || "").replace(/✅ ?/g, "").replace(/⚠ ?/g, "");
+  return cleaned.split(/(\*\*.*?\*\*)/g).map((part, i) =>
+    part.startsWith("**") && part.endsWith("**") ? <b key={i}>{part.slice(2, -2)}</b> : part
+  );
+}
+
 export default function AdminIngestTab() {
-  const { indexingTasks, setIndexingTasks, addIndexingTask, proposedEdges, setProposedEdges } = useAppState();
+  const { indexingTasks, setIndexingTasks, addIndexingTask, proposedEdges, setProposedEdges, activeUser } = useAppState();
   const pushToast = useToast();
 
   const [pipelineRunning, setPipelineRunning] = useState(false);
   const [pipelineReport, setPipelineReport] = useState(null);
+  const [pipelineError, setPipelineError] = useState(null);
 
   const [stalenessRunning, setStalenessRunning] = useState(false);
   const [stalenessReport, setStalenessReport] = useState(null);
+  const [stalenessError, setStalenessError] = useState(null);
 
   const [sourceUrl, setSourceUrl] = useState("");
   const [uploadedFile, setUploadedFile] = useState(null);
   const [docType, setDocType] = useState("circular");
   const [department, setDepartment] = useState("IMD");
   const [entityType, setEntityType] = useState("AMC");
-  const [authorizedBy, setAuthorizedBy] = useState("sarah_compliance");
+  const [authorizedBy, setAuthorizedBy] = useState(activeUser?.username || "amc_admin");
   const [ingestMsg, setIngestMsg] = useState(null);
 
   const runPipeline = async () => {
     setPipelineRunning(true);
     setPipelineReport(null);
+    setPipelineError(null);
     try {
-      const rep = await runIngestPipeline();
+      const rep = await runIngestPipeline({
+        taxonomy_scope: docType,
+        force_reindex: false,
+      });
       setPipelineReport(rep);
     } catch (err) {
-      console.warn("Backend pipeline run error, using local fallback:", err);
-      const rep = {
-        elapsed_seconds: (2.1 + Math.random() * 3).toFixed(2),
-        sebi_rss: { downloaded_count: Math.floor(Math.random() * 4), checked_count: 18 },
-        amfi_portal: { downloaded_count: Math.floor(Math.random() * 2), checked_count: 6 },
-        graph_enrichment: { entities_added: Math.floor(Math.random() * 12), relations_added: Math.floor(Math.random() * 20) },
-        status: "SUCCESS",
-      };
-      setPipelineReport(rep);
+      setPipelineError(err?.message || "Failed to trigger backend ingestion pipeline.");
     } finally {
       setPipelineRunning(false);
     }
@@ -100,22 +106,17 @@ export default function AdminIngestTab() {
   const runStaleness = async () => {
     setStalenessRunning(true);
     setStalenessReport(null);
+    setStalenessError(null);
     try {
       const rep = await checkStaleness();
       setStalenessReport(
         rep.summary ||
           (rep.stale_count === 0
-            ? "**✅ Staleness check complete** — sampled 15 documents, all SHA-256 hashes and HTTP `Last-Modified` headers match the provenance ledger. No drift detected."
-            : `**⚠ Staleness check complete** — sampled 15 documents, **${rep.stale_count}** document(s) show a hash mismatch against the live source. Re-ingestion recommended.`)
+            ? "**Staleness check complete** — sampled documents verified against provenance ledger. No drift detected."
+            : `**Staleness check complete** — **${rep.stale_count}** document(s) show a hash mismatch against the live source. Re-ingestion recommended.`)
       );
     } catch (err) {
-      console.warn("Backend staleness check error, using local fallback:", err);
-      const staleCount = Math.floor(Math.random() * 2);
-      setStalenessReport(
-        staleCount === 0
-          ? "**✅ Staleness check complete** — sampled 15 documents, all SHA-256 hashes and HTTP `Last-Modified` headers match the provenance ledger. No drift detected."
-          : `**⚠ Staleness check complete** — sampled 15 documents, **${staleCount}** document(s) show a hash mismatch against the live source. Re-ingestion recommended.`
-      );
+      setStalenessError(err?.message || "Failed to run staleness check.");
     } finally {
       setStalenessRunning(false);
     }
@@ -124,7 +125,7 @@ export default function AdminIngestTab() {
   const handleRefreshTasks = async () => {
     try {
       const resp = await fetchIndexingTasks(10);
-      if (resp && resp.tasks && resp.tasks.length > 0) {
+      if (resp && Array.isArray(resp.tasks)) {
         setIndexingTasks(resp.tasks);
         pushToast("Indexing tasks refreshed!");
       }
@@ -133,37 +134,60 @@ export default function AdminIngestTab() {
     }
   };
 
-  const handleIngestSubmit = () => {
-    if (uploadedFile || sourceUrl) {
-      const name = uploadedFile ? uploadedFile.name : (sourceUrl.split("/").pop() || "downloaded_circular.pdf");
-      const sha = Array.from({ length: 32 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
-      addIndexingTask(name);
-      setIngestMsg({ type: "success", text: `Document '${name}' accepted! SHA-256: ${sha.slice(0, 12)}. Background indexing started.` });
-      pushToast(`Document accepted! Indexing '${name}' in background...`);
-      setSourceUrl(""); setUploadedFile(null);
-    } else {
+  const handleIngestSubmit = async () => {
+    if (!uploadedFile && !sourceUrl.trim()) {
       setIngestMsg({ type: "error", text: "Please provide a Source URL or upload a file." });
+      return;
+    }
+    const name = uploadedFile ? uploadedFile.name : (sourceUrl.trim().split("/").pop() || "downloaded_circular.pdf");
+    try {
+      let resp;
+      if (uploadedFile) {
+        const fd = new FormData();
+        fd.append("file", uploadedFile);
+        fd.append("doc_type", docType);
+        fd.append("department", department);
+        fd.append("entity_type", entityType);
+        fd.append("authorized_by", authorizedBy);
+        if (sourceUrl.trim()) fd.append("source_url", sourceUrl.trim());
+        resp = await uploadDocument(fd);
+      } else {
+        resp = await runIngestPipeline({
+          source_path: sourceUrl.trim(),
+          taxonomy_scope: docType,
+        });
+      }
+      addIndexingTask(name);
+      setIngestMsg({
+        type: "success",
+        text: resp?.message || `Document '${name}' accepted by backend (${resp?.status || "queued"}).`,
+      });
+      pushToast(`Document accepted! Indexing '${name}'...`);
+      setSourceUrl("");
+      setUploadedFile(null);
+    } catch (err) {
+      setIngestMsg({ type: "error", text: err?.message || `Failed to ingest '${name}'.` });
     }
   };
 
   const confirmEdge = async (id) => {
     try {
       await confirmProposedEdge(id, authorizedBy);
+      setProposedEdges((prev) => prev.filter((p) => p.edge_id !== id));
+      pushToast("Edge confirmed!");
     } catch (err) {
-      console.warn("Backend edge confirm error:", err);
+      pushToast(`Edge confirm failed: ${err?.message || "Unavailable"}`, "error");
     }
-    setProposedEdges((prev) => prev.filter((p) => p.edge_id !== id));
-    pushToast("Edge confirmed!");
   };
 
   const rejectEdge = async (id) => {
     try {
       await rejectProposedEdge(id);
+      setProposedEdges((prev) => prev.filter((p) => p.edge_id !== id));
+      pushToast("Edge rejected.");
     } catch (err) {
-      console.warn("Backend edge reject error:", err);
+      pushToast(`Edge reject failed: ${err?.message || "Unavailable"}`, "error");
     }
-    setProposedEdges((prev) => prev.filter((p) => p.edge_id !== id));
-    pushToast("Edge rejected.");
   };
 
   const STATUS_META = {
@@ -185,10 +209,15 @@ export default function AdminIngestTab() {
             Run Production Ingestion Pipeline
           </Button>
           {pipelineRunning && <div style={{ marginTop: 8 }}><Spinner text="Running RSS poll, AMFI fetch, gateway validation, and graph enrichment..." /></div>}
+          {pipelineError && <div style={{ marginTop: 8 }}><Alert type="error">{pipelineError}</Alert></div>}
           {pipelineReport && (
             <div style={{ marginTop: 8 }}>
               <Alert type="success">
-                Pipeline finished in {pipelineReport.elapsed_seconds}s! Downloaded: {pipelineReport.sebi_rss.downloaded_count} new circulars.
+                {pipelineReport.message || "Pipeline triggered successfully."}
+                {pipelineReport.elapsed_seconds !== undefined ? ` Finished in ${pipelineReport.elapsed_seconds}s.` : ""}
+                {pipelineReport.sebi_rss?.downloaded_count !== undefined
+                  ? ` Downloaded: ${pipelineReport.sebi_rss.downloaded_count} new circulars.`
+                  : ""}
               </Alert>
               <CodeBlock>{JSON.stringify(pipelineReport, null, 2)}</CodeBlock>
             </div>
@@ -200,9 +229,10 @@ export default function AdminIngestTab() {
             Staleness Drift Detection
           </Button>
           {stalenessRunning && <div style={{ marginTop: 8 }}><Spinner text="Checking SHA-256 hashes and HTTP HEAD headers..." /></div>}
+          {stalenessError && <div style={{ marginTop: 8 }}><Alert type="error">{stalenessError}</Alert></div>}
           {stalenessReport && (
             <blockquote className="stMarkdownBlockquote" style={{ marginTop: 8 }}>
-              <span dangerouslySetInnerHTML={{ __html: stalenessReport.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/✅ ?/g, "").replace(/⚠ ?/g, "") }} />
+              <span>{renderBoldText(stalenessReport)}</span>
             </blockquote>
           )}
         </div>

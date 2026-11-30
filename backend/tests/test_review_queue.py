@@ -296,11 +296,15 @@ async def test_governance_batch_parks_ambiguous_verdicts(repo):
 
 
 @pytest.mark.asyncio
-async def test_governance_batch_defers_when_graph_is_unavailable(repo):
+async def test_governance_batch_defers_when_graph_is_unavailable(repo, monkeypatch):
     """With no graph store, the batch must defer rather than fail every item."""
+    from types import SimpleNamespace
+    from app.api import deps
+
     item_id = await repo.enqueue(_item())
     await repo.approve(item_id, "needs_correction", "The AUM value should be 50 crore.", "reviewer_1")
 
+    monkeypatch.setattr(deps, "get_container", lambda: SimpleNamespace(graph=None))
     batch = GovernanceBatch(review_repo=repo, graph_store=None)
     # Force the lazy container lookup to resolve to nothing.
     batch._graph_store = None
@@ -353,20 +357,61 @@ _ESCALATE_BODY = {
 }
 
 
+def _jwt_headers(username: str, role: str) -> dict:
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.core.database import SessionLocal
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        user = db.query(AuthUser).filter(AuthUser.username == username).first()
+        if not user:
+            db.add(AuthUser(
+                username=username,
+                password_hash="",
+                display_name=username,
+                email=f"{username}@amc.com",
+                role=role,
+                status="Active",
+            ))
+        else:
+            user.role = role
+            user.status = "Active"
+        db.commit()
+    token, _ = issue_session_token(username, get_settings().auth_secret_key, 60)
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_viewer_cannot_escalate(client):
     resp = client.post(
         "/api/review-queue/escalate",
         json=_ESCALATE_BODY,
-        headers={"X-User-Role": "viewer", "X-User-ID": "viewer_1"},
+        headers=_jwt_headers("rq_viewer_1", "viewer"),
     )
     assert resp.status_code == 403
+
+
+def test_viewer_cannot_spoof_x_user_role_header(client):
+    unauth = client.post(
+        "/api/review-queue/escalate",
+        json=_ESCALATE_BODY,
+        headers={"X-User-Role": "admin", "X-User-ID": "viewer_1"},
+    )
+    assert unauth.status_code == 401
+
+    escalate = client.post(
+        "/api/review-queue/escalate",
+        json=_ESCALATE_BODY,
+        headers={**_jwt_headers("rq_viewer_1", "viewer"), "X-User-Role": "admin"},
+    )
+    assert escalate.status_code == 403
 
 
 def test_reviewer_can_escalate(client):
     resp = client.post(
         "/api/review-queue/escalate",
         json=_ESCALATE_BODY,
-        headers={"X-User-Role": "reviewer", "X-User-ID": "reviewer_1"},
+        headers=_jwt_headers("rq_reviewer_1", "reviewer"),
     )
     assert resp.status_code == 200
     assert resp.json()["status"] == "queued"
@@ -374,7 +419,7 @@ def test_reviewer_can_escalate(client):
 
 def test_reviewer_cannot_read_queue_wide_endpoints(client):
     """Queue-wide visibility and assignment are management-only."""
-    headers = {"X-User-Role": "reviewer", "X-User-ID": "reviewer_1"}
+    headers = _jwt_headers("rq_reviewer_1", "reviewer")
     assert client.get("/api/review-queue/stats", headers=headers).status_code == 403
     assert client.get("/api/review-queue/unassigned", headers=headers).status_code == 403
     assert client.post(
@@ -385,7 +430,7 @@ def test_reviewer_cannot_read_queue_wide_endpoints(client):
 
 
 def test_compliance_officer_can_manage_queue(client):
-    headers = {"X-User-Role": "compliance_officer", "X-User-ID": "officer_1"}
+    headers = _jwt_headers("rq_officer_1", "compliance_officer")
     assert client.get("/api/review-queue/stats", headers=headers).status_code == 200
     assert client.get("/api/review-queue/unassigned", headers=headers).status_code == 200
 

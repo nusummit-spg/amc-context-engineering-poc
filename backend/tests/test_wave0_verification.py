@@ -19,37 +19,38 @@ if str(backend_dir) not in sys.path:
 import pytest
 from fastapi import HTTPException
 
+from types import SimpleNamespace
 from app.config import get_settings
-from app.compliance.security import Role, get_client_role
-from app.graph.correction_patch_layer import get_correction_patch_layer
+from app.compliance.security import Role, get_client_role, require_jwt_roles, resolve_user_role
+from app.graph.correction_patch_layer import PatchStatus, get_correction_patch_layer
 
 
 def test_test1_anonymous_access_returns_401():
-    """Test 1: Requests without X-User-Role header must return 401 Unauthorized (GOV-01)."""
+    """Test 1: Requests without authentication or using deprecated X-User-Role return 401."""
     with pytest.raises(HTTPException) as exc_info:
         get_client_role(None)
     assert exc_info.value.status_code == 401
-    assert "Authentication required: X-User-Role header missing" in exc_info.value.detail
+    assert "X-User-Role authentication disabled" in exc_info.value.detail
 
 
-def test_test2_invalid_role_returns_400():
-    """Test 2a: Requests with invalid role strings must return 400 Bad Request."""
-    with pytest.raises(HTTPException) as exc_info:
-        get_client_role("hacker")
-    assert exc_info.value.status_code == 400
-    assert "Invalid X-User-Role: 'hacker'" in exc_info.value.detail
+def test_test2_x_user_role_rejected_even_with_admin_claim():
+    """Test 2a: Header-only role strings are always rejected with 401."""
+    for candidate in ("hacker", "admin", "compliance_officer"):
+        with pytest.raises(HTTPException) as exc_info:
+            get_client_role(candidate)
+        assert exc_info.value.status_code == 401
 
 
-def test_test2_valid_role_returns_role_enum():
-    """Test 2b: Requests with valid role header resolve to the correct Role enum."""
-    role = get_client_role("admin")
-    assert role == Role.ADMIN
+def test_test2_valid_jwt_role_resolution():
+    """Test 2b: JWT user claims resolve cleanly to canonical Role enum."""
+    assert resolve_user_role(SimpleNamespace(role="admin")) == Role.ADMIN
+    assert resolve_user_role(SimpleNamespace(role="Compliance & Regulatory Officer")) == Role.COMPLIANCE_OFFICER
+    assert resolve_user_role(SimpleNamespace(role="analyst")) == Role.VIEWER
+    assert require_jwt_roles(SimpleNamespace(role="admin"), [Role.ADMIN]) == Role.ADMIN
 
-    role_comp = get_client_role("compliance_officer")
-    assert role_comp == Role.COMPLIANCE_OFFICER
 
-
-def test_test3_pending_patch_excluded_from_context():
+@pytest.mark.asyncio
+async def test_test3_pending_patch_excluded_from_context():
     """Test 3: Pending/unapproved patches must NOT be applied to serving context (G02-T13)."""
     layer = get_correction_patch_layer()
     layer.clear_all()
@@ -73,13 +74,19 @@ def test_test3_pending_patch_excluded_from_context():
     context = layer.apply_patches_to_context(["HDFC Top 100"], "Baseline fund NAV is 500.0")
     assert "9999.0" not in context, "Security violation: pending patch leaked into retrieval context!"
 
-    # Approve patch and verify it is now included
-    layer.approve_patch(patch_id)
+    # Advance patch through B01 lifecycle (APPROVED -> STAGED -> VERIFIED -> ACTIVE with receipt)
+    await layer.approve_patch(patch_id, actor="approver_wave0")
     active_after = layer.get_active_patches()
     assert len(active_after) == 1
+    assert "9999.0" not in layer.apply_patches_to_context(["HDFC Top 100"], "Baseline fund NAV is 500.0")
+
+    receipt = {"receipt_id": "rcpt_wave0", "status": "verified"}
+    await layer.transition_patch(patch_id, PatchStatus.STAGED, actor="system")
+    await layer.transition_patch(patch_id, PatchStatus.VERIFIED, actor="system", receipt=receipt)
+    await layer.transition_patch(patch_id, PatchStatus.ACTIVE, actor="system", receipt=receipt)
 
     context_approved = layer.apply_patches_to_context(["HDFC Top 100"], "Baseline fund NAV is 500.0")
-    assert "9999.0" in context_approved, "Approved patch was not included in context"
+    assert "9999.0" in context_approved, "Active verified patch was not included in context"
 
 
 def test_test4_auto_approval_disabled():

@@ -46,7 +46,7 @@ from app.models.feedback import (
     MyFeedbackListOut,
 )
 from app.compliance.metrics_store import get_metrics_store
-from app.compliance.security import get_client_role, require_roles
+from app.compliance.security import require_jwt_roles, resolve_user_role
 from app.core.database import SessionLocal, get_db
 from app.feedback import issue_store
 from app.feedback.feedback_cache import get_feedback_cache
@@ -75,15 +75,13 @@ def get_failure_taxonomy() -> Dict[str, Any]:
 
 @router.get("/telemetry", response_model=Dict[str, Any])
 def get_feedback_telemetry(
-    current_role: Optional[Role] = Depends(get_client_role),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
     """Telemetry dashboard endpoint for feedback status cache hit rate,
     active entries, invalidations, and reconciliation drift size (Phase 5).
 
     Args:
-        current_role (Optional[Role]): The current role.
-        current_user (OptionalCurrentUser): Authenticated user context.
+        current_user (CurrentUser): Authenticated user context.
 
     Returns:
         Dict[str, Any]: Dictionary containing result data or status.
@@ -100,32 +98,26 @@ def get_feedback_telemetry(
 
 @router.get("/pending-notice")
 async def get_pending_feedback_notice(
+    current_user: CurrentUser,
     query: str = Query(..., min_length=1, description="User query to check for pending repair feedback"),
     session_id: Optional[str] = Query(None, description="Current session ID"),
     actor_id: Optional[str] = Query(None, description="Current actor / user ID"),
     db: Session = Depends(get_db),
-    current_role: Optional[Role] = Depends(get_client_role),
 ) -> Dict[str, Any]:
     """Check if query matches an existing feedback entry with pending repair.
 
     Args:
+        current_user (CurrentUser): Authenticated user context.
         query (str): Search query or input text.
         session_id (Optional[str]): Unique identifier of the session.
         actor_id (Optional[str]): Unique identifier of the actor.
         db (Session): Database session instance.
-        current_role (Optional[Role]): The current role.
 
     Returns:
         Dict[str, Any]: Dictionary containing result data or status.
     """
     matcher = get_intent_matcher()
-    role_str = (
-        current_role.value
-        if hasattr(current_role, "value")
-        else str(current_role)
-        if current_role
-        else None
-    )
+    role_str = resolve_user_role(current_user).value
     notice = await matcher.check_pending_feedback(
         query=query,
         session_id=session_id,
@@ -138,12 +130,12 @@ async def get_pending_feedback_notice(
 
 @router.get("/status", response_model=FeedbackStatusCheckResponse)
 def get_feedback_status(
+    current_user: CurrentUser,
     response_id: Optional[str] = Query(None, description="Response ID to check status for"),
     query: Optional[str] = Query(None, description="User query text to match"),
     query_text: Optional[str] = Query(None, description="Alternative parameter for user query text"),
     tenant_id: Optional[str] = Query(None, description="Tenant ID scope"),
     db: Session = Depends(get_db),
-    current_role: Optional[Role] = Depends(get_client_role),
 ) -> Dict[str, Any]:
     """Check if query (or response_id) matches an open reported issue.
     Returns concise, non-blocking status information for rendering in the feedback modal.
@@ -370,23 +362,15 @@ def get_my_feedback(
 
 
 @router.post("/reconcile-categories", response_model=Dict[str, Any])
-@require_roles([Role.ADMIN, Role.COMPLIANCE_OFFICER])
 def reconcile_feedback_categories(
+    current_user: CurrentUser,
     issue_id: Optional[str] = Query(None, description="Optional single issue_id to reconcile"),
     db: Session = Depends(get_db),
-    current_role: Role = Depends(get_client_role),
 ) -> Dict[str, Any]:
     """Trigger reconciliation job to recalculate feedback_issue_category_counts from response_feedback records.
     Guarantees counter consistency against drift (§8).
-
-    Args:
-        issue_id (Optional[str]): Unique identifier of the issue.
-        db (Session): Database session instance.
-        current_role (Role): The current role.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
     """
+    require_jwt_roles(current_user, [Role.ADMIN, Role.COMPLIANCE_OFFICER])
     res = issue_store.reconcile_issue_category_counts(db=db, issue_id=issue_id)
     return res
 
@@ -394,67 +378,29 @@ def reconcile_feedback_categories(
 # ── Issue Lifecycle & Repair Engine Linkage (Phase 3) ─────────────────────────
 
 
-def is_admin_tier_role(user: Optional[Any], client_role: Optional[Role]) -> bool:
-    """Validate that user has an admin-tier role (Admin or Compliance Officer).
-    Checks both token-authenticated session and X-User-Role header.
-
-    Args:
-        user (Optional[Any]): The user.
-        client_role (Optional[Role]): The client role.
-
-    Returns:
-        bool: True if condition is met or operation succeeded, False otherwise.
-    """
-    ADMIN_ROLES = {
-        "admin",
-        "compliance_officer",
-        "compliance & regulatory officer",
-        "compliance officer",
-        "amc_admin",
-        "compliance_lead",
-    }
-    if user:
-        role_clean = (getattr(user, "role", "") or "").strip().lower()
-        if role_clean in ADMIN_ROLES or "admin" in role_clean or "compliance" in role_clean:
-            return True
+def is_admin_tier_role(user: Optional[Any], _unused_client_role: Optional[Role] = None) -> bool:
+    """Validate that the JWT-authenticated user has an admin-tier role (Admin or Compliance Officer)."""
+    if not user:
         return False
-
-    if client_role in [Role.ADMIN, Role.COMPLIANCE_OFFICER]:
-        return True
-
-    return False
+    return resolve_user_role(user) in {Role.ADMIN, Role.COMPLIANCE_OFFICER}
 
 
 @router.post("/issues/{issue_id}/repair", response_model=IssueRepairTransitionResponse)
 def initiate_issue_repair(
     issue_id: str,
+    current_user: CurrentUser,
     payload: Optional[IssueRepairTransitionRequest] = None,
     db: Session = Depends(get_db),
-    current_role: Optional[Role] = Depends(get_client_role),
-    current_user: OptionalCurrentUser = None,
 ) -> Dict[str, Any]:
-    """Transition an issue to 'in_repair' and create or reuse a Repair Engine task (Phase 3).
-    Guarantees idempotency (Section 9):
-    If the issue already has a repair_task_id, reuses it without duplicate creation.
-
-    Args:
-        issue_id (str): Unique identifier of the issue.
-        payload (Optional[IssueRepairTransitionRequest]): Request or event payload.
-        db (Session): Database session instance.
-        current_role (Optional[Role]): The current role.
-        current_user (OptionalCurrentUser): Authenticated user context.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
-    """
-    if not is_admin_tier_role(current_user, current_role):
+    """Transition an issue to 'in_repair' and create or reuse a Repair Engine task (Phase 3)."""
+    if not is_admin_tier_role(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied. Admin-tier role required to initiate repair.",
         )
     linkage = get_repair_linkage_service()
     actor_id = payload.actor_id if payload else None
-    if not actor_id and current_user:
+    if not actor_id:
         actor_id = current_user.username
     metadata = payload.metadata if payload else None
     try:
@@ -480,32 +426,17 @@ def initiate_issue_repair(
 def transition_issue_lifecycle_status(
     issue_id: str,
     payload: IssueStatusUpdateRequest,
+    current_user: CurrentUser,
     db: Session = Depends(get_db),
-    current_role: Optional[Role] = Depends(get_client_role),
-    current_user: OptionalCurrentUser = None,
 ) -> Dict[str, Any]:
-    """Update lifecycle status of a FeedbackIssue (Section 6 & 9).
-    Statuses: reported, under_review, in_repair, resolved, closed, reopened.
-    Transitioning to in_repair automatically links/creates repair_task_id.
-    Transitioning to reopened clears repair_task_id for fresh triage determination.
-
-    Args:
-        issue_id (str): Unique identifier of the issue.
-        payload (IssueStatusUpdateRequest): Request or event payload.
-        db (Session): Database session instance.
-        current_role (Optional[Role]): The current role.
-        current_user (OptionalCurrentUser): Authenticated user context.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
-    """
-    if not is_admin_tier_role(current_user, current_role):
+    """Update lifecycle status of a FeedbackIssue (Section 6 & 9)."""
+    if not is_admin_tier_role(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied. Admin-tier role required to update issue lifecycle.",
         )
     linkage = get_repair_linkage_service()
-    actor_id = payload.actor_id or (current_user.username if current_user else None)
+    actor_id = payload.actor_id or current_user.username
     try:
         result = linkage.transition_issue_status(
             db=db,
@@ -531,22 +462,11 @@ def transition_issue_lifecycle_status(
 @router.get("/issues/{issue_id}", response_model=FeedbackIssueDetailOut)
 def get_feedback_issue(
     issue_id: str,
+    current_user: CurrentUser,
     db: Session = Depends(get_db),
-    current_role: Optional[Role] = Depends(get_client_role),
-    current_user: OptionalCurrentUser = None,
 ) -> Dict[str, Any]:
-    """Retrieve full issue metadata, repair task linkage, and linked feedback entries.
-
-    Args:
-        issue_id (str): Unique identifier of the issue.
-        db (Session): Database session instance.
-        current_role (Optional[Role]): The current role.
-        current_user (OptionalCurrentUser): Authenticated user context.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
-    """
-    if not is_admin_tier_role(current_user, current_role):
+    """Retrieve full issue metadata, repair task linkage, and linked feedback entries."""
+    if not is_admin_tier_role(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied. Admin-tier role required to view issue details.",
@@ -563,6 +483,7 @@ def get_feedback_issue(
 
 @router.get("/issues", response_model=FeedbackIssueListOut)
 def list_feedback_issues(
+    current_user: CurrentUser,
     status: Optional[str] = Query(None, description="Filter by status (reported, under_review, in_repair, resolved, closed, reopened)"),
     tenant_id: Optional[str] = Query(None, description="Filter by tenant ID"),
     q: Optional[str] = Query(None, description="Search query across query text, issue ID, entities, or repair task ID"),
@@ -571,27 +492,9 @@ def list_feedback_issues(
     page: Optional[int] = Query(None, ge=1, description="1-indexed page number"),
     page_size: Optional[int] = Query(None, ge=1, le=200, description="Page size"),
     db: Session = Depends(get_db),
-    current_role: Optional[Role] = Depends(get_client_role),
-    current_user: OptionalCurrentUser = None,
 ) -> Dict[str, Any]:
-    """List feedback issues with optional status/tenant filtering, server-side search (q), and pagination.
-
-    Args:
-        status (Optional[str]): Target status value.
-        tenant_id (Optional[str]): Unique identifier of the tenant.
-        q (Optional[str]): The q.
-        limit (int): Maximum number of records to return.
-        offset (int): Offset index for pagination.
-        page (Optional[int]): The page.
-        page_size (Optional[int]): The page size.
-        db (Session): Database session instance.
-        current_role (Optional[Role]): The current role.
-        current_user (OptionalCurrentUser): Authenticated user context.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
-    """
-    if not is_admin_tier_role(current_user, current_role):
+    """List feedback issues with optional status/tenant filtering, server-side search (q), and pagination."""
+    if not is_admin_tier_role(current_user):
         raise HTTPException(
             status_code=403,
             detail="Access denied. Admin-tier role required to view issue triage queue.",
@@ -613,7 +516,7 @@ def list_feedback_issues(
     query = db.query(FeedbackIssue)
     if status_val and status_val.strip().lower() != "all":
         query = query.filter(FeedbackIssue.status == status_val.strip().lower())
-    effective_tenant = tenant_id or (getattr(current_user, "tenant_id", None) if current_user else None)
+    effective_tenant = tenant_id or getattr(current_user, "tenant_id", None)
     if effective_tenant:
         query = query.filter(
             (FeedbackIssue.tenant_id == effective_tenant) | (FeedbackIssue.tenant_id.is_(None))
@@ -650,27 +553,17 @@ def list_feedback_issues(
 
 
 @router.post("", response_model=FeedbackOut, status_code=status.HTTP_201_CREATED)
-@require_roles([Role.REVIEWER, Role.COMPLIANCE_OFFICER, Role.ADMIN])
 def submit_feedback(
     payload: FeedbackIn,
     background_tasks: BackgroundTasks,
-    current_role: Role = Depends(get_client_role),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
 
     """Record or update human failure taxonomy feedback for an LLM response.
     Requires at least one failure code OR non-empty commentary.
     Upserts by (response_id, actor_id) directly to data.db (single source of truth).
-
-    Args:
-        payload (FeedbackIn): Request or event payload.
-        background_tasks (BackgroundTasks): Background tasks runner for deferred execution.
-        current_role (Role): The current role.
-        current_user (OptionalCurrentUser): Authenticated user context.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
     """
+    require_jwt_roles(current_user, [Role.REVIEWER, Role.COMPLIANCE_OFFICER, Role.ADMIN])
     feedback_text_clean = (payload.feedback_text or "").strip()
     if not payload.selected_categories and not feedback_text_clean:
         raise HTTPException(
@@ -679,7 +572,7 @@ def submit_feedback(
         )
 
     # Resolve actor from authenticated session if not explicitly in payload
-    effective_actor_id = payload.actor_id or (current_user.username if current_user else None)
+    effective_actor_id = payload.actor_id or current_user.username
 
     # Cancel active timer if one is running for this query/session
     try:
@@ -910,6 +803,7 @@ def submit_feedback(
 
 @router.get("", response_model=List[Dict[str, Any]])
 def get_feedback(
+    current_user: CurrentUser,
     response_id: Optional[str] = Query(None, description="Filter by response ID"),
     session_id: Optional[str] = Query(None, description="Filter by session ID"),
     limit: int = Query(50, ge=1, le=500),
@@ -973,82 +867,46 @@ def get_feedback(
 
 @router.get("/category-analytics", response_model=List[FeedbackCategoryAnalytics])
 def get_feedback_category_analytics(
+    current_user: CurrentUser,
     period: str = Query(default="2024-09", description="Reporting period (e.g. 2024-09, 2024-09-week-1)")
 ) -> List[FeedbackCategoryAnalytics]:
-    """Retrieve F01-F12 category frequency, trend, and velocity analytics for a reporting period.
-
-    Args:
-        period (str): The period.
-
-    Returns:
-        List[FeedbackCategoryAnalytics]: List of resulting items or records.
-    """
+    """Retrieve F01-F12 category frequency, trend, and velocity analytics for a reporting period."""
     metrics_store = get_metrics_store()
     return metrics_store.get_category_analytics(period=period)
 
 
 @router.post("/category-analytics/refresh", response_model=List[FeedbackCategoryAnalytics])
-@require_roles([Role.ADMIN, Role.COMPLIANCE_OFFICER])
 def refresh_feedback_category_analytics(
+    current_user: CurrentUser,
     period: str = Query(default="2024-09", description="Reporting period to recalculate"),
-    current_role: Role = Depends(get_client_role),
 ) -> List[FeedbackCategoryAnalytics]:
-    """Trigger on-demand recalculation and aggregation of category analytics.
-
-    Args:
-        period (str): The period.
-        current_role (Role): The current role.
-
-    Returns:
-        List[FeedbackCategoryAnalytics]: List of resulting items or records.
-    """
+    """Trigger on-demand recalculation and aggregation of category analytics."""
+    require_jwt_roles(current_user, [Role.ADMIN, Role.COMPLIANCE_OFFICER])
     metrics_store = get_metrics_store()
     return metrics_store.refresh_category_analytics(period=period)
 
 
 @router.get("/high-priority", response_model=List[FeedbackQualityMetrics])
-@require_roles([Role.COMPLIANCE_OFFICER, Role.ADMIN])
 def get_high_priority_feedback(
+    current_user: CurrentUser,
     limit: int = Query(default=20, ge=1, le=100, description="Max high-priority items to return"),
-    current_role: Role = Depends(get_client_role),
 ) -> List[FeedbackQualityMetrics]:
-    """Fetch prioritized P0 (Critical/Regulatory) and P1 (High) feedback items for immediate triage.
-
-    Args:
-        limit (int): Maximum number of records to return.
-        current_role (Role): The current role.
-
-    Returns:
-        List[FeedbackQualityMetrics]: List of resulting items or records.
-    """
+    """Fetch prioritized P0 (Critical/Regulatory) and P1 (High) feedback items for immediate triage."""
+    require_jwt_roles(current_user, [Role.COMPLIANCE_OFFICER, Role.ADMIN])
     metrics_store = get_metrics_store()
     return metrics_store.get_high_priority_feedback(limit=limit)
 
 
 @router.get("/responses/{response_id}/quality-score", response_model=ResponseQualityMetrics)
-def get_response_quality_metrics(response_id: str) -> ResponseQualityMetrics:
-    """Fetch composite ResponseQualityMetrics and Traditional vs ContextGraph delta for a response.
-
-    Args:
-        response_id (str): Unique identifier of the response.
-
-    Returns:
-        ResponseQualityMetrics: ResponseQualityMetrics object containing the operation result.
-    """
+def get_response_quality_metrics(response_id: str, current_user: CurrentUser) -> ResponseQualityMetrics:
+    """Fetch composite ResponseQualityMetrics and Traditional vs ContextGraph delta for a response."""
     metrics_store = get_metrics_store()
     return metrics_store.get_response_quality(response_id=response_id)
 
 
 @router.get("/{feedback_id}/quality-metrics", response_model=FeedbackQualityMetrics)
-def get_feedback_quality_metrics(feedback_id: str) -> FeedbackQualityMetrics:
-    """Fetch detail score, clarity, credibility, actionability, and priority tier for a specific feedback ID.
-
-    Args:
-        feedback_id (str): Unique identifier of the feedback.
-
-    Returns:
-        FeedbackQualityMetrics: Resulting FeedbackQualityMetrics instance.
-    """
+def get_feedback_quality_metrics(feedback_id: str, current_user: CurrentUser) -> FeedbackQualityMetrics:
+    """Fetch detail score, clarity, credibility, actionability, and priority tier for a specific feedback ID."""
     metrics_store = get_metrics_store()
     metrics = metrics_store.get_feedback_quality(feedback_id=feedback_id)
     if not metrics:
@@ -1067,22 +925,13 @@ class FeedbackQualityUpdateIn(BaseModel):
 
 
 @router.patch("/{feedback_id}/quality-metrics", response_model=FeedbackQualityMetrics)
-@require_roles([Role.REVIEWER, Role.COMPLIANCE_OFFICER, Role.ADMIN])
 def update_feedback_quality_assessment(
     feedback_id: str,
     update_in: FeedbackQualityUpdateIn,
-    current_role: Role = Depends(get_client_role),
+    current_user: CurrentUser,
 ) -> FeedbackQualityMetrics:
-    """Update feedback quality scoring or priority tier assignment.
-
-    Args:
-        feedback_id (str): Unique identifier of the feedback.
-        update_in (FeedbackQualityUpdateIn): The update in.
-        current_role (Role): The current role.
-
-    Returns:
-        FeedbackQualityMetrics: Resulting FeedbackQualityMetrics instance.
-    """
+    """Update feedback quality scoring or priority tier assignment."""
+    require_jwt_roles(current_user, [Role.REVIEWER, Role.COMPLIANCE_OFFICER, Role.ADMIN])
     metrics_store = get_metrics_store()
     updated = metrics_store.update_feedback_quality(
         feedback_id=feedback_id,
@@ -1344,20 +1193,12 @@ async def run_follow_up_detection_logic(
 @router.post("/follow-up-detection", response_model=Dict[str, Any])
 async def detect_follow_up_correction(
     payload: FollowUpDetectionIn,
+    current_user: CurrentUser,
     background_tasks: BackgroundTasks = BackgroundTasks(),
-    current_role: Role = Depends(get_client_role)
 ) -> Dict[str, Any]:
     """Detect if a follow-up query is actually an implicit correction attempt.
     If detected, auto-creates structured feedback in data.db and registers a provisional
     patch in CorrectionPatchLayer (passive self-healing).
-
-    Args:
-        payload (FollowUpDetectionIn): Request or event payload.
-        background_tasks (BackgroundTasks): Background tasks runner for deferred execution.
-        current_role (Role): The current role.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
     """
     res = await run_follow_up_detection_logic(
         session_id=payload.session_id,
@@ -1366,7 +1207,7 @@ async def detect_follow_up_correction(
         original_query=payload.original_query,
         original_response=payload.original_response,
         session_history=payload.session_history,
-        current_role_value=current_role.value if current_role else None,
+        current_role_value=resolve_user_role(current_user).value,
         background_tasks=background_tasks,
     )
     if res.get("error") and not res.get("is_correction"):

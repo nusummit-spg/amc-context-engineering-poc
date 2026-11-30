@@ -48,7 +48,7 @@ async def main():
     required_files = [
         "requirements.txt",
         "alembic.ini",
-        "pyproject.toml",
+        "app/main.py",
     ]
     
     for file in required_files:
@@ -82,17 +82,17 @@ async def main():
     
     # Step 3: Compile all Python files
     print("Step 3: Compiling Python files...")
+    import py_compile
     compile_errors = []
-    for py_file in app_dir.rglob("*.py"):
-        ret, stdout, stderr = await run_command(
-            f"python -m py_compile {py_file.relative_to(backend_dir)}",
-            cwd=str(backend_dir),
-        )
-        if ret != 0:
-            compile_errors.append((str(py_file), stderr))
+    compiled_count = 0
+    for py_file in sorted(app_dir.rglob("*.py")):
+        try:
+            py_compile.compile(str(py_file), doraise=True)
+            compiled_count += 1
+        except py_compile.PyCompileError as exc:
+            compile_errors.append((str(py_file), str(exc)))
             all_passed = False
-        else:
-            print(f"  OK: {py_file.relative_to(backend_dir)}")
+    print(f"  OK: Compiled {compiled_count} Python files under app/")
     
     if compile_errors:
         print(f"\n  ERROR: {len(compile_errors)} files failed to compile:")
@@ -130,7 +130,7 @@ async def main():
     # Step 5: Dependencies check
     print("Step 5: Checking installed dependencies...")
     ret, stdout, stderr = await run_command(
-        "pip list --format=freeze",
+        f'"{sys.executable}" -m pip list --format=freeze',
         cwd=str(backend_dir),
     )
     if ret == 0:

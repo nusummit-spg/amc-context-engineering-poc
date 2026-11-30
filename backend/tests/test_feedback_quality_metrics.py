@@ -74,6 +74,24 @@ def test_evaluate_feedback_p3_minor_tier():
     assert metrics.detail_score <= 0.3
 
 
+def _fb_jwt_headers(username: str, role: str) -> dict:
+    from app.auth.security import issue_session_token
+    from app.config import get_settings
+    from app.core.database import SessionLocal
+    from app.schemas.auth_users_table import AuthUser
+
+    with SessionLocal() as db:
+        u = db.query(AuthUser).filter(AuthUser.username == username).first()
+        if not u:
+            db.add(AuthUser(username=username, password_hash="", display_name=username, email=f"{username}@amc.com", role=role, status="Active"))
+        else:
+            u.role = role
+            u.status = "Active"
+        db.commit()
+    tok, _ = issue_session_token(username, get_settings().auth_secret_key, 60)
+    return {"Authorization": f"Bearer {tok}"}
+
+
 def test_feedback_rbac_viewer_blocked_from_submit(client):
     """A user with Role 'viewer' is blocked from submitting feedback (HTTP 403)."""
     fb_payload = {
@@ -87,8 +105,7 @@ def test_feedback_rbac_viewer_blocked_from_submit(client):
         "selected_categories": ["F01"],
         "feedback_text": "Viewer commentary",
     }
-    # Pass viewer role header
-    res = client.post("/api/feedback", json=fb_payload, headers={"X-User-Role": "viewer"})
+    res = client.post("/api/feedback", json=fb_payload, headers=_fb_jwt_headers("fb_qm_viewer", "viewer"))
     assert res.status_code == 403
     assert "Access denied" in res.json()["detail"]
 
@@ -106,19 +123,19 @@ def test_feedback_rbac_compliance_officer_allowed_to_submit(client):
         "selected_categories": ["F05"],
         "feedback_text": "Outdated circular version referenced in answer.",
     }
-    res = client.post("/api/feedback", json=fb_payload, headers={"X-User-Role": "compliance_officer"})
+    res = client.post("/api/feedback", json=fb_payload, headers=_fb_jwt_headers("fb_qm_co", "compliance_officer"))
     assert res.status_code == 201
     assert res.json()["status"] == "recorded"
 
 
 def test_feedback_rbac_viewer_blocked_from_refresh_analytics(client):
     """A user with Role 'viewer' is blocked from refreshing category analytics."""
-    res = client.post("/api/feedback/category-analytics/refresh", headers={"X-User-Role": "viewer"})
+    res = client.post("/api/feedback/category-analytics/refresh", headers=_fb_jwt_headers("fb_qm_viewer", "viewer"))
     assert res.status_code == 403
 
 
 def test_feedback_rbac_admin_allowed_to_refresh_analytics(client):
     """A user with Role 'admin' or 'compliance_officer' can refresh category analytics."""
-    res = client.post("/api/feedback/category-analytics/refresh", headers={"X-User-Role": "admin"})
+    res = client.post("/api/feedback/category-analytics/refresh", headers=_fb_jwt_headers("fb_qm_admin", "admin"))
     assert res.status_code == 200
     assert isinstance(res.json(), list)

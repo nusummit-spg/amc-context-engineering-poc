@@ -238,8 +238,8 @@ export default function AdminFeedbackIssuesTab() {
           <TextInput
             placeholder="Search query text, entities, issue ID..."
             value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
+            onChange={(val) => {
+              setSearchQuery(val);
               setCurrentPage(1);
             }}
           />

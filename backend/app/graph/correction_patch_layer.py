@@ -951,6 +951,7 @@ class CorrectionPatchLayer:
             patch: The updated patch object.
         """
         patch_key = self._key(patch_id)
+        entity_attr_key = self._make_key(patch.entity_id, patch.attribute)
         
         patch_dict = patch.to_dict() if hasattr(patch, 'to_dict') else asdict(patch)
         patch_json = json.dumps(patch_dict)
@@ -958,10 +959,15 @@ class CorrectionPatchLayer:
         if self.redis is not None:
             try:
                 self.redis.set(patch_key, patch_json)
+                self.redis.set(entity_attr_key, patch_json)
             except Exception as exc:
                 logger.debug("Redis update notice: %s", exc)
         
         with self._lock:
+            for k, v in list(self._mem_store.items()):
+                if isinstance(v, dict) and v.get("patch_id") == patch_id:
+                    self._mem_store[k] = patch_dict
+            self._mem_store[entity_attr_key] = patch_dict
             self._mem_store[patch_key] = patch_dict
             self._mem_store[patch_id] = patch_dict
 

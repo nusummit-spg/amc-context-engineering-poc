@@ -1509,6 +1509,15 @@ class FastPathInterceptor:
 
     def _format_amc_aggregation_answer(self, amc_response: Any) -> str:
         """Format AMC aggregation response as markdown table."""
+        if getattr(amc_response, "policy_blocked", False) or getattr(amc_response, "error_message", None):
+            err_msg = getattr(amc_response, "error_message", "Metric aggregation is blocked by financial policy.")
+            err_code = getattr(amc_response, "error_code", "METRIC_POLICY_BLOCKED")
+            return (
+                f"## AMC AAUM Aggregation Blocked (`{err_code}`)\n\n"
+                f"{err_msg}\n\n"
+                f"Please contact a Data Steward to approve `aaum_crore` aggregation before running cross-scheme AAUM rankings."
+            )
+
         lines = [
             "# Asset Management Companies (AMCs) by Total AUM\n",
             "| Rank | Asset Management Company (AMC) | Total AUM (₹ Cr) | Distinct Schemes | Total Plans | Average Plan AUM (₹ Cr) |",
