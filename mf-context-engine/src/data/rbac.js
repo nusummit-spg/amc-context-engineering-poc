@@ -100,6 +100,13 @@ export const ROLE_PERMISSIONS = {
   },
 };
 
+export function isAdminRole(role) {
+  if (!role) return false;
+  if (ROLE_PERMISSIONS[role]?.can_view_admin_panel) return true;
+  const norm = String(role).toLowerCase().trim();
+  return norm === "admin" || norm === "administrator" || norm === "compliance_officer";
+}
+
 export const DEFAULT_USER_PROFILES = [
   {
     username: "sarah.compliance",

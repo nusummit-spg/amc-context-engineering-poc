@@ -177,6 +177,36 @@ class RepairEngineIntegration:
         
         from app.api.routes.governance import assess_risk_level
 
+        # Resolve original feedback provenance (feedback_id, actor_id, query_text, tenant_id)
+        fb_id = record.feedback_ref
+        fb_actor_id = None
+        fb_query_text = None
+        fb_tenant_id = None
+        if db:
+            try:
+                from app.schemas.response_feedback_table import ResponseFeedback
+                fb_row = None
+                if fb_id:
+                    fb_row = db.query(ResponseFeedback).filter(ResponseFeedback.feedback_id == fb_id).first()
+                if not fb_row:
+                    fb_row = db.query(ResponseFeedback).filter(ResponseFeedback.response_id == record.response_id).first()
+                if fb_row:
+                    fb_id = fb_row.feedback_id
+                    fb_actor_id = fb_row.actor_id
+                    fb_query_text = fb_row.query_text
+            except Exception as fb_lookup_err:
+                logger.debug("Feedback provenance lookup notice: %s", fb_lookup_err)
+
+            try:
+                from app.schemas.query_evidence_table import QueryEvidence
+                qe_row = db.query(QueryEvidence).filter(QueryEvidence.response_id == record.response_id).first()
+                if qe_row:
+                    fb_query_text = fb_query_text or qe_row.query_text
+                    fb_tenant_id = getattr(qe_row, "tenant_id", None)
+                    fb_actor_id = fb_actor_id or getattr(qe_row, "user_id", None)
+            except Exception as qe_lookup_err:
+                logger.debug("QueryEvidence provenance lookup notice: %s", qe_lookup_err)
+
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             for idx, claim in enumerate(correction_claims, 1):
                 try:
@@ -188,10 +218,32 @@ class RepairEngineIntegration:
                     # Deduplication: check if patch layer already has an active patch for this entity/attribute
                     from app.graph.correction_patch_layer import get_correction_patch_layer, CorrectionPatch
                     p_layer = get_correction_patch_layer()
-                    entity_str = str(claim.get("entity_id") or "unknown_entity")
+                    entity_str = str(claim.get("entity_id") or claim.get("entity_name") or "unknown_entity")
+                    entity_name_str = str(claim.get("entity_name") or entity_str)
                     attr_str = str(claim.get("attribute") or "general")
+                    claim["entity_id"] = entity_str
+                    claim["entity_name"] = entity_name_str
+
+                    provenance_payload = {
+                        "source": "unified_feedback_loop",
+                        "response_id": record.response_id,
+                        "feedback_id": fb_id or "manual",
+                        "actor_id": fb_actor_id or "system",
+                        "proposer_username": fb_actor_id or "system",
+                        "proposer_id": fb_actor_id or "system",
+                        "entity_name": entity_name_str,
+                        "query_text": fb_query_text,
+                        "extraction_method": claim.get("source", "unknown"),
+                        "tenant_id": fb_tenant_id or "default",
+                    }
+
                     existing_p = p_layer.get_correction(entity_str, attr_str)
                     if existing_p and (existing_p.corrected_value == corrected_val or (existing_p.provenance and existing_p.provenance.get("response_id") == record.response_id)):
+                        # Refresh provenance if the pre-registered patch had missing fields
+                        if existing_p.provenance is not None:
+                            for pk, pv in provenance_payload.items():
+                                if pv and not existing_p.provenance.get(pk):
+                                    existing_p.provenance[pk] = pv
                         log_step_info(logger, "PATCH_REUSED", "Step 2: Found matching patch %s for %s.%s; reusing without duplication", existing_p.patch_id, entity_str, attr_str)
                         result["patches_created"].append(existing_p.patch_id)
                         continue
@@ -216,6 +268,7 @@ class RepairEngineIntegration:
                         claim=claim,
                         response_id=record.response_id,
                         approved=claim_is_auto_approved,
+                        provenance=provenance_payload,
                     )
                     
                     patch_id = (patch_response.get("patch_id") if isinstance(patch_response, dict) else None) or f"patch_{uuid.uuid4().hex[:12]}"
@@ -227,21 +280,43 @@ class RepairEngineIntegration:
                         p_layer = get_correction_patch_layer()
                         p_obj = CorrectionPatch(
                             patch_id=patch_id,
-                            entity_id=str(claim.get("entity_id") or "unknown_entity"),
-                            attribute=str(claim.get("attribute") or "general"),
+                            entity_id=entity_str,
+                            attribute=attr_str,
                             canonical_value=canonical_val,
                             corrected_value=corrected_val,
                             confidence=conf,
-                            provenance={"source": "unified_feedback_loop", "response_id": record.response_id},
+                            provenance=provenance_payload,
                             approved=claim_is_auto_approved,
                             created_at=_now_iso(),
                             expires_at=None if claim_is_auto_approved else (datetime.utcnow() + timedelta(days=7)).isoformat() + "Z",
                         )
-                        p_layer._mem_store[patch_id] = asdict(p_obj)
+                        p_dict = p_obj.to_dict() if hasattr(p_obj, "to_dict") else asdict(p_obj)
+                        p_layer._mem_store[patch_id] = p_dict
+                        p_layer._mem_store[p_layer._key(patch_id)] = p_dict
                         k = p_layer._make_key(p_obj.entity_id, p_obj.attribute)
-                        p_layer._mem_store[k] = asdict(p_obj)
+                        p_layer._mem_store[k] = p_dict
                     except Exception as p_sync_err:
                         logger.debug("Local patch store sync notice: %s", p_sync_err)
+
+                    # Also sync into the in-process amc_repair RepairEngine instance
+                    try:
+                        from app.adapters_config import get_repair_engine
+                        re_engine = get_repair_engine()
+                        existing_re = await re_engine.patch_layer.get_patch(patch_id)
+                        if not existing_re:
+                            await re_engine.add_correction(
+                                entity_id=entity_str,
+                                attribute=attr_str,
+                                canonical_value=canonical_val,
+                                corrected_value=corrected_val,
+                                confidence=conf,
+                                provenance=provenance_payload,
+                                approved=False,
+                                patch_id=patch_id,
+                                entity_name=entity_name_str,
+                            )
+                    except Exception as re_sync_err:
+                        logger.debug("In-process RepairEngine sync notice: %s", re_sync_err)
                     log_step_info(
                         logger,
                         "PATCH_CREATED",
@@ -442,6 +517,7 @@ class RepairEngineIntegration:
         claim: Dict[str, Any],
         response_id: str,
         approved: bool = False,
+        provenance: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Create a single patch via HTTP API.
@@ -457,18 +533,21 @@ class RepairEngineIntegration:
         """
         url = f"{self.repair_service_url}/api/patches"
         
+        prov = {
+            "source": "unified_feedback_loop",
+            "response_id": response_id,
+            "entity_name": claim.get("entity_name"),
+            "extraction_method": claim.get("source", "unknown"),
+            **(provenance or {}),
+        }
         payload = {
             "entity_id": claim.get("entity_id") or claim.get("entity_name") or "unknown_entity",
+            "entity_name": claim.get("entity_name") or claim.get("entity_id"),
             "attribute": claim.get("attribute") or "general",
             "canonical_value": claim.get("rejected_value") or "canonical",
             "corrected_value": claim.get("asserted_value") or claim.get("rejected_value") or "repair_flagged",
             "confidence": float(claim.get("confidence", 0.75)),
-            "provenance": {
-                "source": "unified_feedback_loop",
-                "response_id": response_id,
-                "entity_name": claim.get("entity_name"),
-                "extraction_method": claim.get("source", "unknown")
-            },
+            "provenance": prov,
             "approved": approved
         }
         
@@ -480,9 +559,11 @@ class RepairEngineIntegration:
                 payload["attribute"]
             )
             
-            response = await client.post(url, json=payload)
+            from app.services.repair_service_auth import build_repair_service_headers
+            headers = build_repair_service_headers(["patch_read", "patch_create"])
+            response = await client.post(url, json=payload, headers=headers)
             
-            if response.status_code == 200:
+            if response.status_code in (200, 201):
                 data = response.json()
                 logger.debug("Repair engine response: %s", data)
                 return data
@@ -521,8 +602,10 @@ class RepairEngineIntegration:
             entity_ids_str = ",".join(entity_ids)
             url = f"{self.repair_service_url}/api/patches/for-entities"
             
+            from app.services.repair_service_auth import build_repair_service_headers
+            headers = build_repair_service_headers(["patch_read"])
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url, params={"entity_ids": entity_ids_str})
+                response = await client.get(url, params={"entity_ids": entity_ids_str}, headers=headers)
                 
                 if response.status_code == 200:
                     data = response.json()

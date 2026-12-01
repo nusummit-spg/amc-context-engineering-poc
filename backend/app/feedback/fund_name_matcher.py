@@ -86,7 +86,7 @@ class FundNameMatcher:
         self._embeddings_initialized = False
 
     def _load_default_fund_master(self) -> List[Dict[str, Any]]:
-        """Load default fund master.
+        """Load default fund master from JSON or financial.db fallback.
 
         Returns:
             List[Dict[str, Any]]: List of resulting items or records.
@@ -98,6 +98,29 @@ class FundNameMatcher:
                     return json.load(f)
             except Exception as exc:
                 logger.warning("Could not load fund_master.json: %s", exc)
+
+        # Fast fallback to financial.db distinct scheme names (no external model needed)
+        fin_db = Path(__file__).resolve().parent.parent.parent / "data" / "financial.db"
+        if fin_db.exists():
+            try:
+                import sqlite3
+                conn = sqlite3.connect(str(fin_db))
+                rows = conn.execute(
+                    "SELECT DISTINCT scheme_display_name, isin_growth_payout FROM source_rows "
+                    "WHERE scheme_display_name IS NOT NULL AND isin_growth_payout IS NOT NULL "
+                    "LIMIT 2000"
+                ).fetchall()
+                conn.close()
+                seen = set()
+                out = []
+                for name, isin in rows:
+                    key = (name.strip().lower(), isin.strip())
+                    if key not in seen:
+                        seen.add(key)
+                        out.append({"fund_name": name.strip(), "isin": isin.strip()})
+                return out
+            except Exception as exc:
+                logger.debug("financial.db fund master fallback notice: %s", exc)
         return []
 
     def _get_fund_embeddings(self):
@@ -236,16 +259,17 @@ class FundNameMatcher:
             fname = fund["fund_name"].lower()
             if use_rapidfuzz:
                 from rapidfuzz import fuzz
-                score = fuzz.token_set_ratio(clean_input, fname) / 100.0
+                score = fuzz.token_sort_ratio(clean_input, fname) / 100.0
             else:
                 import difflib
                 score = difflib.SequenceMatcher(None, clean_input, fname).ratio()
 
-            # Boost score if key words (like bluechip, large cap) match
-            words_in_input = set(clean_input.split())
-            words_in_fname = set(fname.split())
+            # Boost score only if distinctive non-generic keywords match
+            stopwords = {"fund", "scheme", "plan", "growth", "direct", "regular", "mutual", "india", "amc", "the", "of"}
+            words_in_input = set(clean_input.split()) - stopwords
+            words_in_fname = set(fname.split()) - stopwords
             overlap = len(words_in_input & words_in_fname)
-            if overlap >= 2:
+            if overlap >= 2 and len(words_in_input) > 0 and overlap / len(words_in_input) >= 0.6:
                 score = min(score + 0.15, 1.0)
 
             if score >= self.FUZZY_THRESHOLD:
@@ -258,7 +282,7 @@ class FundNameMatcher:
         return candidates
 
     def _embedding_match(self, user_input: str) -> List[FundCandidate]:
-        """Embedding match.
+        """Embedding match (only runs when fund_master is populated and fuzzy match found nothing).
 
         Args:
             user_input (str): The user input.
@@ -266,6 +290,12 @@ class FundNameMatcher:
         Returns:
             List[FundCandidate]: List of resulting items or records.
         """
+        if not self.fund_master or not self.fund_names:
+            return []
+        # Avoid loading a multi-hundred-MB model synchronously during API requests
+        # unless explicitly pre-loaded or fewer than 200 funds.
+        if len(self.fund_master) > 200:
+            return []
         embedder = get_embedder()
         fund_embeddings = self._get_fund_embeddings()
         if embedder is None or fund_embeddings is None:

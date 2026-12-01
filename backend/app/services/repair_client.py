@@ -5,6 +5,7 @@ import logging
 from typing import Dict, List, Optional, Any
 
 from .client_base import ServiceClient
+from .repair_service_auth import build_repair_service_headers
 
 logger = logging.getLogger("repair_client")
 
@@ -64,7 +65,11 @@ class RepairServiceClient(ServiceClient):
         
         logger.info(f"Creating patch: {entity_id}.{attribute}")
         
-        response = await self.post("/api/patches", payload)
+        response = await self.post(
+            "/api/patches",
+            payload,
+            headers=build_repair_service_headers(["patch_read", "patch_create"]),
+        )
         return response["patch_id"]
     
     async def get_patches_for_entities(
@@ -82,7 +87,11 @@ class RepairServiceClient(ServiceClient):
             List[Dict[str, Any]]: List of resulting items or records.
         """
         params = {"entity_ids": ",".join(entity_ids)}
-        response = await self.get("/api/patches/for-entities", params=params)
+        response = await self.get(
+            "/api/patches/for-entities",
+            params=params,
+            headers=build_repair_service_headers(["patch_read"]),
+        )
         return response.get("patches", [])
     
     async def get_pending_corrections(self) -> List[Dict[str, Any]]:
@@ -91,7 +100,10 @@ class RepairServiceClient(ServiceClient):
         Returns:
             List[Dict[str, Any]]: List of resulting items or records.
         """
-        response = await self.get("/api/patches/pending")
+        response = await self.get(
+            "/api/patches/pending",
+            headers=build_repair_service_headers(["patch_read"]),
+        )
         return response.get("patches", [])
     
     async def approve_patch(self, patch_id: str) -> bool:

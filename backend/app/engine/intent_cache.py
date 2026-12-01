@@ -473,7 +473,8 @@ class IntentAwareCache:
             for entries in self._entries_by_domain.values()
             for e in entries
         }
-        self._persist_to_disk()
+        if removed_count > 0:
+            self._persist_to_disk()
         return removed_count
 
     def invalidate_domain(self, domain_intent: str) -> None:

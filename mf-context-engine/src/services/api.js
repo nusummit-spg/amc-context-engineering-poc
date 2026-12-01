@@ -1095,12 +1095,23 @@ export async function fetchPendingCorrections() {
   return await request("/governance/pending-corrections");
 }
 
+export async function fetchApprovedCorrections() {
+  return await request("/governance/approved-corrections");
+}
+
 export async function fetchCorrectionDetail(patchId) {
   return await request(`/governance/correction/${patchId}`);
 }
 
 export async function approveCorrection(patchId, comment = "") {
   return await request(`/governance/approve/${patchId}`, {
+    method: "POST",
+    body: JSON.stringify({ comment }),
+  });
+}
+
+export async function promoteCorrection(patchId, comment = "") {
+  return await request(`/governance/promote/${patchId}`, {
     method: "POST",
     body: JSON.stringify({ comment }),
   });

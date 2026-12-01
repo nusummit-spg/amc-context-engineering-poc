@@ -78,6 +78,31 @@ class CorrectionExtractor:
         "CATEGORY": ["category", "fund category", "cap category", "cap type", "market cap", "fund type"]
     }
 
+    _NON_ENTITY_TERMS = {
+        "ter", "expense ratio", "total expense ratio", "total expense", "cost ratio",
+        "nav", "net asset value", "unit price",
+        "aum", "assets under management", "average aum", "corpus", "fund size",
+        "exit load", "redemption charge", "exit fee",
+        "minimum investment", "min investment", "minimum amount",
+        "sharpe ratio", "alpha", "beta", "risk grade", "risk category", "benchmark",
+        "sebi", "amfi", "rbi",
+    }
+
+    _FUND_NAME_REGEX = re.compile(
+        r"\b((?:HDFC|Axis|SBI|ICICI(?:\s+Prudential)?|Mirae(?:\s+Asset)?|Kotak(?:\s+Mahindra)?|"
+        r"Nippon(?:\s+India)?|Aditya\s+Birla(?:\s+Sun\s+Life)?|ABSL|UTI|Tata|Parag\s+Parikh|"
+        r"PPFAS|Quant|DSP|Franklin(?:\s+Templeton)?|Canara(?:\s+Robeco)?|Sundaram|Invesco|"
+        r"Motilal\s+Oswal|Bandhan|HSBC|Edelweiss|PGIM|Union|Baroda|JM|LIC|NuSummit)"
+        r"(?:\s+[A-Za-z0-9&\-]+){1,7}?\s+(?:Fund|Scheme|ETF|Plan))\b",
+        re.IGNORECASE,
+    )
+
+    _NON_VALUE_NUMBER_REGEX = re.compile(
+        r"\b(?:Top|Nifty|Sensex|BSE|NSE|S&P|MSCI|FTSE|Russell|Tier|Series|Phase)\s+\d+\b"
+        r"|\bF(?:0[1-9]|1[0-2])\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self, spacy_model: str = "en_core_web_sm"):
         """Initialize a new instance of CorrectionExtractor.
 
@@ -85,6 +110,15 @@ class CorrectionExtractor:
             spacy_model (str): The spacy model.
         """
         self.spacy_model = spacy_model
+
+    def _mask_non_value_numbers(self, text: str) -> str:
+        """Mask numbers embedded inside fund/index names or failure codes."""
+        if not text:
+            return ""
+        return self._NON_VALUE_NUMBER_REGEX.sub(
+            lambda m: re.sub(r"\d+", " ", m.group(0)),
+            text,
+        )
 
     def _extract_numbers(self, text: str) -> List[float]:
         """Extract numeric values from text (handles currency ₹, Rs, decimals, %).
@@ -95,8 +129,9 @@ class CorrectionExtractor:
         Returns:
             List[float]: List of resulting items or records.
         """
+        cleaned = self._mask_non_value_numbers(text or "")
         pattern = r"(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?"
-        matches = re.findall(pattern, text or "")
+        matches = re.findall(pattern, cleaned)
         return [float(m) for m in matches if m]
 
     def _detect_attribute(self, text: str) -> Optional[str]:
@@ -115,8 +150,12 @@ class CorrectionExtractor:
                     return attr_name
         return None
 
+    def _is_non_entity_phrase(self, candidate: str) -> bool:
+        c = re.sub(r"^the\s+", "", (candidate or "").strip(), flags=re.IGNORECASE).lower()
+        return not c or c in self._NON_ENTITY_TERMS
+
     def _extract_entity(self, text: str) -> Optional[str]:
-        """Extract fund or organization entity using spaCy NER with fallback patterns.
+        """Extract fund or organization entity using fund patterns and spaCy NER.
 
         Args:
             text (str): Input text content.
@@ -127,23 +166,33 @@ class CorrectionExtractor:
         if not text:
             return None
 
+        # 1. Explicit AMC / Mutual Fund scheme pattern first (prevents attribute phrases winning)
+        fund_match = self._FUND_NAME_REGEX.search(text)
+        if fund_match:
+            cand = fund_match.group(1).strip()
+            if not self._is_non_entity_phrase(cand):
+                return cand
+
+        # 2. spaCy NER filtering out attribute phrases
         nlp = get_nlp(self.spacy_model)
         if nlp:
             try:
                 doc = nlp(text)
                 for ent in doc.ents:
-                    if ent.label_ == "ORG" and "fund" in ent.text.lower():
-                        return ent.text.strip()
+                    cand = ent.text.strip()
+                    if ent.label_ in ("ORG", "PRODUCT") and any(w in cand.lower() for w in ("fund", "scheme", "etf")) and not self._is_non_entity_phrase(cand):
+                        return cand
                 for ent in doc.ents:
-                    if ent.label_ == "ORG":
-                        return ent.text.strip()
+                    cand = ent.text.strip()
+                    if ent.label_ == "ORG" and not self._is_non_entity_phrase(cand):
+                        return cand
             except Exception as exc:
                 logger.debug("spaCy extraction error: %s", exc)
 
-        # Fallback regex pattern for capitalized Fund / Asset names
-        pattern = r'\b([A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+){1,5}(?:\s+Fund|\s+Scheme)?)\b'
+        # 3. Fallback regex pattern for capitalized Fund / Asset names
+        pattern = r'\b([A-Z][A-Za-z0-9]+(?:\s+[A-Z0-9][A-Za-z0-9]+){1,5}\s+(?:Fund|Scheme|ETF))\b'
         match = re.search(pattern, text)
-        if match:
+        if match and not self._is_non_entity_phrase(match.group(1)):
             return match.group(1).strip()
         return None
 
@@ -176,8 +225,23 @@ class CorrectionExtractor:
         rejected_value = None
 
         if len(feedback_numbers) >= 2:
-            asserted_value = str(feedback_numbers[0])
-            rejected_value = str(feedback_numbers[1])
+            masked_fb = self._mask_non_value_numbers(feedback_text or "")
+            asserted_m = re.search(
+                r"(?:should\s+be|actually(?:\s+is)?|is\s+actually|corrected\s+to|is)\s+(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?",
+                masked_fb,
+                re.IGNORECASE,
+            )
+            rejected_m = re.search(
+                r"(?:not|instead\s+of|rather\s+than|was)\s+(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?",
+                masked_fb,
+                re.IGNORECASE,
+            )
+            if asserted_m and rejected_m:
+                asserted_value = str(float(asserted_m.group(1)))
+                rejected_value = str(float(rejected_m.group(1)))
+            else:
+                asserted_value = str(feedback_numbers[0])
+                rejected_value = str(feedback_numbers[1])
         elif len(feedback_numbers) == 1:
             asserted_value = str(feedback_numbers[0])
             if response_numbers:

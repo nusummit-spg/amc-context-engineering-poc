@@ -158,8 +158,17 @@ class Synthesizer:
         except Exception as exc:
             logger.warning("LLM synthesis call failed (%s), generating extractive context fallback", exc)
             # Extractive fallback over retrieved sources
-            top_snippets = [src.snippet for src in context.sources[:3] if src.snippet]
-            fallback_text = "\n\n".join(top_snippets) if top_snippets else "Context retrieved from indexed corpus."
+            top_snippets = [
+                f"{src.snippet.strip()} [{src.source_index}]"
+                for src in context.sources[:3]
+                if src.snippet and src.snippet.strip()
+            ]
+            fallback_text = (
+                "Based on the retrieved context, here are the most relevant excerpts:\n\n"
+                + "\n\n".join(f"- {snip}" for snip in top_snippets)
+                if top_snippets
+                else "Context retrieved from indexed corpus."
+            )
             return SynthesisOutput(
                 answer=fallback_text,
                 structured_rows=[],

@@ -156,34 +156,38 @@ class ServiceClient:
     async def get(
         self,
         endpoint: str,
-        params: Optional[Dict] = None
+        params: Optional[Dict] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """HTTP GET request.
 
         Args:
             endpoint (str): The endpoint.
             params (Optional[Dict]): Execution parameters mapping.
+            headers (Optional[Dict[str, str]]): Optional extra request headers.
 
         Returns:
             Dict[str, Any]: Dictionary containing result data or status.
         """
-        return await self._request("GET", endpoint, params=params)
+        return await self._request("GET", endpoint, params=params, headers=headers)
     
     async def post(
         self,
         endpoint: str,
-        data: Dict[str, Any]
+        data: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """HTTP POST request.
 
         Args:
             endpoint (str): The endpoint.
             data (Dict[str, Any]): Input data payload.
+            headers (Optional[Dict[str, str]]): Optional extra request headers.
 
         Returns:
             Dict[str, Any]: Dictionary containing result data or status.
         """
-        return await self._request("POST", endpoint, json_data=data)
+        return await self._request("POST", endpoint, json_data=data, headers=headers)
     
     async def put(
         self,

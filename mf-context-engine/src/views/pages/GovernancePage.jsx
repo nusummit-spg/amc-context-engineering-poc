@@ -21,7 +21,9 @@ import Selectbox from "../../components/widgets/Selectbox";
 import Alert from "../../components/widgets/Alert";
 import {
   fetchPendingCorrections,
+  fetchApprovedCorrections,
   approveCorrection,
+  promoteCorrection,
   rejectCorrection,
   batchApproveCorrections,
   runGovernanceBatch,
@@ -29,6 +31,7 @@ import {
 
 export default function GovernancePage() {
   const [corrections, setCorrections] = useState([]);
+  const [approvedCorrections, setApprovedCorrections] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
@@ -48,8 +51,12 @@ export default function GovernancePage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchPendingCorrections();
-      setCorrections(Array.isArray(data) ? data : []);
+      const [pendingData, approvedData] = await Promise.all([
+        fetchPendingCorrections(),
+        fetchApprovedCorrections().catch(() => []),
+      ]);
+      setCorrections(Array.isArray(pendingData) ? pendingData : []);
+      setApprovedCorrections(Array.isArray(approvedData) ? approvedData : []);
     } catch (err) {
       console.error("Failed loading pending corrections:", err);
       setError(err.message || "Failed to load governance review queue.");
@@ -103,15 +110,32 @@ export default function GovernancePage() {
     setSuccessMsg(null);
     try {
       await approveCorrection(patchId, "Approved via Governance Review UI");
-      setSuccessMsg(`Patch ${patchId} successfully approved and promoted to canonical graph.`);
-      setCorrections((prev) => prev.filter((c) => c.patch_id !== patchId));
+      setSuccessMsg(`Patch ${patchId} approved (PENDING -> APPROVED). Click 'Promote & Activate' below to make it live in queries.`);
       setSelectedIds((prev) => {
         const next = new Set(prev);
         next.delete(patchId);
         return next;
       });
+      await loadData();
     } catch (err) {
       setError(`Approval failed: ${err.message}`);
+    } finally {
+      setActionInProgress(false);
+    }
+  };
+
+  const handlePromote = async (patchId) => {
+    setActionInProgress(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await promoteCorrection(patchId, "Promoted and activated via Governance Review UI");
+      setSuccessMsg(
+        res?.message || `Patch ${patchId} promoted and activated! Next queries will reflect this correction.`
+      );
+      await loadData();
+    } catch (err) {
+      setError(`Promotion failed: ${err.message}`);
     } finally {
       setActionInProgress(false);
     }
@@ -162,22 +186,20 @@ export default function GovernancePage() {
   };
 
   const handleRunAutoApproveBatch = async () => {
-    console.log("FRONTEND: handleRunAutoApproveBatch clicked");
     setAutoBatchLoading(true);
     setError(null);
     setSuccessMsg(null);
     try {
-      console.log("FRONTEND: Calling runGovernanceBatch(0.95, 'LOW', false)...");
       const res = await runGovernanceBatch(0.95, "LOW", false);
-      console.log("FRONTEND: runGovernanceBatch response:", res);
-      const approvedCount = res.approved ?? 0;
+      const recCount = res.recommended_for_approval ?? res.approved ?? 0;
+      const reviewCount = res.requires_detailed_review ?? 0;
       setSuccessMsg(
-        `Hands-Free Auto-Approval Batch completed: ${approvedCount} high-confidence (>=95%) low-risk patch(es) promoted directly into Canonical Knowledge Graph.`
+        `Review categorization completed: ${recCount} high-confidence (>=95%) LOW-risk patch(es) recommended for approval, ${reviewCount} require detailed review. Explicit human approval and promotion remain required per REP-01.`
       );
       await loadData();
     } catch (err) {
       console.error("FRONTEND: runGovernanceBatch error:", err);
-      setError(`Auto-approval batch failed: ${err.message}`);
+      setError(`Review batch failed: ${err.message}`);
     } finally {
       setAutoBatchLoading(false);
     }
@@ -579,6 +601,117 @@ export default function GovernancePage() {
                     </tr>
                   );
                 })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Approved Corrections Ready for Promotion & Activation */}
+      <div className="card" style={{ padding: 0, overflow: "hidden", marginTop: 20 }}>
+        <div
+          style={{
+            padding: "12px 16px",
+            background: "rgba(37, 99, 235, 0.05)",
+            borderBottom: "1px solid rgba(0,0,0,0.08)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 14 }}>
+            <ShieldCheck size={17} color="#2563eb" />
+            Approved — Ready to Promote &amp; Activate ({approvedCorrections.length})
+          </div>
+          <span style={{ fontSize: 12, color: "#64748b" }}>
+            Two-step governance: Approved patches must be promoted &amp; activated to take effect in queries.
+          </span>
+        </div>
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: "rgba(0,0,0,0.02)", borderBottom: "1px solid rgba(0,0,0,0.08)" }}>
+                <th style={{ padding: "10px 14px" }}>Entity / ISIN</th>
+                <th style={{ padding: "10px 14px" }}>Attribute</th>
+                <th style={{ padding: "10px 14px" }}>Current Canonical</th>
+                <th style={{ padding: "10px 14px" }}>Approved Value</th>
+                <th style={{ padding: "10px 14px" }}>Status</th>
+                <th style={{ padding: "10px 14px" }}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {approvedCorrections.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ padding: 24, textAlign: "center", color: "#64748b" }}>
+                    No approved patches waiting for promotion.
+                  </td>
+                </tr>
+              ) : (
+                approvedCorrections.map((c) => (
+                  <tr key={`approved-${c.patch_id}`} style={{ borderBottom: "1px solid rgba(0,0,0,0.05)" }}>
+                    <td style={{ padding: "10px 14px" }}>
+                      <div style={{ fontWeight: 600, color: "#1e293b" }}>{c.entity_name}</div>
+                      <div style={{ fontSize: 11, color: "#64748b", fontFamily: "monospace" }}>{c.entity_id}</div>
+                    </td>
+                    <td style={{ padding: "10px 14px" }}>
+                      <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 4, background: "rgba(0,0,0,0.06)", fontWeight: 600, fontSize: 12 }}>
+                        {c.attribute}
+                      </span>
+                    </td>
+                    <td style={{ padding: "10px 14px", color: "#64748b" }}>{c.current_value || "—"}</td>
+                    <td style={{ padding: "10px 14px", fontWeight: 700, color: "#059669" }}>{c.proposed_value}</td>
+                    <td style={{ padding: "10px 14px" }}>
+                      <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 4, fontSize: 11, fontWeight: 700, background: "rgba(37, 99, 235, 0.12)", color: "#2563eb" }}>
+                        {c.status || "APPROVED"}
+                      </span>
+                    </td>
+                    <td style={{ padding: "10px 14px" }}>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <button
+                          type="button"
+                          onClick={() => handlePromote(c.patch_id)}
+                          disabled={actionInProgress}
+                          title="Promote and activate this approved patch so subsequent queries reflect it"
+                          style={{
+                            border: "none",
+                            background: "#2563eb",
+                            color: "white",
+                            borderRadius: 4,
+                            padding: "5px 10px",
+                            cursor: "pointer",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 12,
+                            fontWeight: 600,
+                          }}
+                        >
+                          <Zap size={13} />
+                          Promote &amp; Activate
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveEvidenceModal(c)}
+                          style={{
+                            border: "1px solid rgba(0,0,0,0.1)",
+                            background: "transparent",
+                            color: "#475569",
+                            borderRadius: 4,
+                            padding: "4px 8px",
+                            cursor: "pointer",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 12,
+                          }}
+                        >
+                          <Eye size={13} />
+                          Details
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
               )}
             </tbody>
           </table>

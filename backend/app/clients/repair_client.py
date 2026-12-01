@@ -57,9 +57,8 @@ class RepairServiceClient:
                 pool=5.0,      # Time to acquire connection from pool
             )
             
-            headers = {}
-            if auth_token:
-                headers["Authorization"] = f"Bearer {auth_token}"
+            from app.services.repair_service_auth import build_repair_service_headers
+            headers = build_repair_service_headers(["patch_read"], auth_token=auth_token)
             
             async with httpx.AsyncClient(timeout=timeout) as client:
                 res = await client.get(
@@ -105,9 +104,8 @@ class RepairServiceClient:
         try:
             timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
             
-            headers = {}
-            if auth_token:
-                headers["Authorization"] = f"Bearer {auth_token}"
+            from app.services.repair_service_auth import build_repair_service_headers
+            headers = build_repair_service_headers(["patch_read"], auth_token=auth_token)
             
             async with httpx.AsyncClient(timeout=timeout) as client:
                 res = await client.post(
@@ -189,8 +187,10 @@ class RepairServiceClient:
                     request_id = request_id_ctx.get("")
                     session_id = session_id_ctx.get("")
                     
+                    from app.services.repair_service_auth import build_repair_service_headers
                     headers = {
                         "Content-Type": "application/json",
+                        **build_repair_service_headers(["patch_read", "patch_create"]),
                     }
                     if request_id:
                         headers["X-Request-ID"] = request_id
@@ -348,7 +348,11 @@ class RepairServiceClient:
                 from app.core.logging import request_id_ctx, session_id_ctx
                 request_id = request_id_ctx.get("")
                 session_id = session_id_ctx.get("")
-                headers = {"Content-Type": "application/json"}
+                from app.services.repair_service_auth import build_repair_service_headers
+                headers = {
+                    "Content-Type": "application/json",
+                    **build_repair_service_headers(["patch_read", "patch_create"]),
+                }
                 if request_id:
                     headers["X-Request-ID"] = request_id
                     headers["X-Trace-ID"] = request_id

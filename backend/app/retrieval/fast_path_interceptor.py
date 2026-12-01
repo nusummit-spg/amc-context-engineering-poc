@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from app.core.metrics import QueryMetrics
 from app.models.query import (
+    AssembledContext,
     Citation,
     OrchestratorResponse,
     QueryIntent,
@@ -479,13 +480,12 @@ class FastPathInterceptor:
             metrics.record_fast_path_miss()  # GAP 2: Metrics
             return None
 
-        # Match attribute against patches
+        # Match attribute against patches (enforce serving eligibility: ACTIVE + verified + receipt)
         matched_patch = None
         for p in patches:
             p_attr = (p.get("attribute") or "").upper().strip()
-            p_approved = p.get("approved", False)
             p_conf = float(p.get("confidence", 1.0))
-            if p_approved and p_conf >= 0.85 and p_attr == target_attr:
+            if self._is_serving_eligible_patch(p) and p_conf >= 0.85 and p_attr == target_attr:
                 matched_patch = p
                 break
 
@@ -1902,13 +1902,7 @@ class FastPathInterceptor:
         Returns:
             List[Dict[str, Any]]: List of resulting items or records.
         """
-        if self._repair_client:
-            try:
-                return await self._repair_client.get_patches_for_entities(entity_ids)
-            except Exception as exc:
-                logger.debug("FastPath remote patch lookup notice: %s", exc)
-
-        # Local patch layer check
+        # Local patch layer check (only serving-eligible ACTIVE patches)
         layer = self._patch_layer
         if not layer:
             try:
@@ -1919,20 +1913,31 @@ class FastPathInterceptor:
 
         if layer:
             try:
+                from app.graph.correction_patch_layer import is_serving_eligible
                 res = []
+                seen_ids = set()
                 for eid in entity_ids:
                     pts = layer.get_patches_for_entity(eid)
                     for p in pts:
+                        if p.patch_id in seen_ids:
+                            continue
+                        seen_ids.add(p.patch_id)
+                        p_status = p.status.value if hasattr(p.status, "value") else str(getattr(p, "status", "PENDING"))
                         res.append({
                             "patch_id": p.patch_id,
                             "entity_id": p.entity_id,
+                            "entity_name": (p.provenance or {}).get("entity_name") if isinstance(p.provenance, dict) else None,
                             "attribute": p.attribute,
                             "canonical_value": p.canonical_value,
                             "corrected_value": p.corrected_value,
                             "confidence": p.confidence,
+                            "status": p_status,
                             "approved": p.approved,
+                            "verified_at": getattr(p, "verified_at", None),
+                            "publication_receipt": getattr(p, "publication_receipt", None),
+                            "can_serve": is_serving_eligible(p, tenant="default"),
                         })
-                if res:
+                if any(r.get("can_serve") for r in res):
                     return res
             except Exception as exc:
                 logger.debug("Local patch lookup notice: %s", exc)
@@ -1945,18 +1950,32 @@ class FastPathInterceptor:
             for eid in entity_ids:
                 pts = await engine.patch_layer.get_patches_for_entity(eid)
                 for p in pts:
+                    p_status = p.status.value if hasattr(p.status, "value") else str(getattr(p, "status", "PENDING"))
                     res.append({
                         "patch_id": p.patch_id,
                         "entity_id": p.entity_id,
+                        "entity_name": getattr(p, "entity_name", None),
                         "attribute": p.attribute,
                         "canonical_value": p.canonical_value if p.canonical_value is not None else p.original_value,
                         "corrected_value": p.corrected_value,
                         "confidence": p.confidence,
+                        "status": p_status,
                         "approved": p.approved,
+                        "verified_at": getattr(p, "verified_at", None),
+                        "publication_receipt": getattr(p, "publication_receipt", None),
+                        "can_serve": p.can_serve() if callable(getattr(p, "can_serve", None)) else False,
                     })
-            return res
+            if any(r.get("can_serve") for r in res):
+                return res
         except Exception:
-            return []
+            pass
+
+        if self._repair_client:
+            try:
+                return await self._repair_client.get_patches_for_entities(entity_ids)
+            except Exception as exc:
+                logger.debug("FastPath remote patch lookup notice: %s", exc)
+        return []
 
     def _build_direct_response(
         self,
@@ -1974,12 +1993,17 @@ class FastPathInterceptor:
         Returns:
             OrchestratorResponse: OrchestratorResponse object containing the operation result.
         """
-        entity = patch.get("entity_id", "The scheme")
+        entity = patch.get("entity_name") or patch.get("entity_id", "The scheme")
         attr = patch.get("attribute", "attribute").lower()
-        val = patch.get("corrected_value", "")
+        attr_display = attr.upper() if attr in ("ter", "nav", "aum") else attr
+        val = str(patch.get("corrected_value", "")).strip()
+        if attr in ("ter", "exit_load", "return") and val and not val.endswith("%"):
+            val_display = f"{val}%"
+        else:
+            val_display = val
         patch_id = patch.get("patch_id", "patch_verified")
 
-        answer_text = f"The {attr} of {entity} is {val}. [1]"
+        answer_text = f"The {attr_display} of {entity} is {val_display}. [1]"
         citation_title = f"Repair Engine Registry ({patch_id})"
 
         synth = SynthesisOutput(
@@ -2044,10 +2068,19 @@ class FastPathInterceptor:
             quality_gate_passed=True,
         )
 
+        context = AssembledContext(
+            context_text=f"[1] Authoritative Ground Truth: {entity} {attr_display} is {val_display}.",
+            token_count=20,
+            token_budget=12000,
+            sources=[source],
+            quality_score=1.0,
+            passed_quality_gate=True,
+        )
+
         return OrchestratorResponse(
             intent=intent,
             retrieval=None,
-            context=None,
+            context=context,
             synthesis=synth,
             trace=trace,
             metrics=None,

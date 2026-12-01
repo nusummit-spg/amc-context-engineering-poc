@@ -1290,10 +1290,11 @@ async def invalidate_intent_cache_domain(
 async def clear_intent_cache(
     current_user: CurrentUser,
 ) -> dict:
-    """Clear entire intent classification cache.
-    
-    R1-09b: Restored with authentication. Requires admin or compliance_officer role.
-    A01 FIX (C-01): Clears real IntentAwareCache buckets.
+    """Clear intent and semantic caches for the requesting admin user only.
+
+    Requires admin or compliance_officer role. Invalidates only entries
+    belonging to current_user (and current_user.tenant_id when set) rather than
+    flushing cached results globally for all users.
     """
     user_role = _normalize_role(current_user.role)
     if user_role not in ["admin", "compliance_officer"]:
@@ -1302,18 +1303,65 @@ async def clear_intent_cache(
             detail="Cache clearing requires admin or compliance_officer role"
         )
 
-    from app.engine.intent_cache import clear_cache as clear_intent_aware_cache
-    from app.engine.intent_cache import get_cache
+    from app.engine.intent_cache import invalidate_user_intent_cache
+    from app.retrieval.cache import invalidate_user_semantic_cache
+    from app.engine.hyde import invalidate_user_hyde_cache
+    from app.engine.text_to_cypher import invalidate_user_cypher_cache
+    from app.engine.entity_resolver import invalidate_user_resolver_cache
+    from app.feedback.intent_matcher import clear_pending_feedback_cache
 
-    icache = get_cache()
-    old_size = sum(len(v) for v in icache._entries_by_domain.values())
-    clear_intent_aware_cache()
-    logger.info("Intent cache cleared by %s: %d entries removed", current_user.username, old_size)
+    target_user_id = current_user.username
+    target_tenant_id = getattr(current_user, "tenant_id", None)
+
+    intent_removed = invalidate_user_intent_cache(target_user_id, target_tenant_id)
+    semantic_removed = invalidate_user_semantic_cache(target_user_id, target_tenant_id)
+    hyde_removed = invalidate_user_hyde_cache(target_user_id, target_tenant_id)
+    cypher_removed = invalidate_user_cypher_cache(target_user_id, target_tenant_id)
+    resolver_removed = invalidate_user_resolver_cache(target_user_id, target_tenant_id)
+    clear_pending_feedback_cache(suppress_prior_feedbacks=True)
+
+    total_removed = (
+        intent_removed
+        + semantic_removed
+        + hyde_removed
+        + cypher_removed
+        + resolver_removed
+    )
+
+    logger.info(
+        "User-scoped intent cache cleared for user=%s (tenant=%s): "
+        "intent=%d, semantic=%d, hyde=%d, cypher=%d, resolver=%d",
+        target_user_id,
+        target_tenant_id,
+        intent_removed,
+        semantic_removed,
+        hyde_removed,
+        cypher_removed,
+        resolver_removed,
+    )
 
     return {
         "status": "cleared",
-        "entries_cleared": old_size,
-        "cleared_layers": ["intent_cache", "feedback_pending_notice_cache"],
+        "scope": "user",
+        "user": target_user_id,
+        "tenant_id": target_tenant_id,
+        "entries_cleared": total_removed,
+        "breakdown": {
+            "intent_cache": intent_removed,
+            "semantic_cache": semantic_removed,
+            "hyde_cache": hyde_removed,
+            "cypher_cache": cypher_removed,
+            "resolver_cache": resolver_removed,
+        },
+        "cleared_layers": [
+            "intent_cache",
+            "semantic_cache",
+            "hyde_cache",
+            "cypher_cache",
+            "resolver_cache",
+            "feedback_pending_notice_cache",
+        ],
         "cleared_by": current_user.username,
+        "message": f"Cleared {total_removed} cached entries for user '{target_user_id}'.",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }

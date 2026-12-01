@@ -70,6 +70,8 @@ class CorrectionPatchLayer:
         source: str = "feedback",
         auto_approve: bool = False,
         provenance: Optional[Dict[str, Any]] = None,
+        patch_id: Optional[str] = None,
+        entity_name: Optional[str] = None,
     ) -> CorrectionPatch:
         """Create patch.
         
@@ -85,17 +87,22 @@ class CorrectionPatchLayer:
             source (str): The source.
             auto_approve (bool): IGNORED - all patches start PENDING per REP-01
             provenance (Optional[Dict[str, Any]]): The provenance.
+            patch_id (Optional[str]): Optional explicit patch identifier.
+            entity_name (Optional[str]): Optional human-readable entity name.
 
         Returns:
             CorrectionPatch: Resulting CorrectionPatch instance.
         """
-        patch_id = f"patch_{uuid.uuid4().hex[:12]}"
+        patch_id = patch_id or f"patch_{uuid.uuid4().hex[:12]}"
         orig = canonical_value if canonical_value is not None else original_value
+        prov = dict(provenance or {})
+        resolved_entity_name = entity_name or prov.get("entity_name")
         
         # B01: All patches start PENDING, auto_approve ignored per REP-01
         patch = CorrectionPatch(
             patch_id=patch_id,
             entity_id=entity_id,
+            entity_name=resolved_entity_name,
             attribute=attribute,
             corrected_value=corrected_value,
             original_value=orig,
@@ -103,7 +110,7 @@ class CorrectionPatchLayer:
             confidence=confidence,
             status=PatchStatus.PENDING,  # B01: Always PENDING initially
             source=source,
-            provenance=provenance or {},
+            provenance=prov,
         )
         
         await self.cache.set(self._key(patch_id), patch.to_dict())
@@ -251,6 +258,30 @@ class CorrectionPatchLayer:
             log_step_error(logger, "PATCH_REJECT_INVALID", "Cannot reject %s: %s", patch_id, e)
             return False
 
+    async def stage_patch(self, patch_id: str, actor: Optional[str] = None, receipt: Optional[Dict[str, Any]] = None) -> bool:
+        """Stage an approved patch (APPROVED -> STAGED)."""
+        try:
+            return await self.transition_patch(patch_id, PatchStatus.STAGED, actor=actor, receipt=receipt)
+        except StateTransitionError as e:
+            log_step_error(logger, "PATCH_STAGE_INVALID", "Cannot stage %s: %s", patch_id, e)
+            return False
+
+    async def verify_patch(self, patch_id: str, receipt: Dict[str, Any], actor: Optional[str] = None) -> bool:
+        """Verify a staged patch (STAGED -> VERIFIED)."""
+        try:
+            return await self.transition_patch(patch_id, PatchStatus.VERIFIED, actor=actor, receipt=receipt)
+        except StateTransitionError as e:
+            log_step_error(logger, "PATCH_VERIFY_INVALID", "Cannot verify %s: %s", patch_id, e)
+            return False
+
+    async def activate_patch(self, patch_id: str, receipt: Dict[str, Any], actor: Optional[str] = None) -> bool:
+        """Activate a verified patch (VERIFIED -> ACTIVE)."""
+        try:
+            return await self.transition_patch(patch_id, PatchStatus.ACTIVE, actor=actor, receipt=receipt)
+        except StateTransitionError as e:
+            log_step_error(logger, "PATCH_ACTIVATE_INVALID", "Cannot activate %s: %s", patch_id, e)
+            return False
+
     async def get_all_pending(self) -> List[CorrectionPatch]:
         """Retrieve all pending (PENDING status) patches.
         
@@ -268,6 +299,29 @@ class CorrectionPatchLayer:
                 if status == "PENDING" or status == PatchStatus.PENDING.value:
                     pending.append(CorrectionPatch(**data))
         return pending
+
+    async def get_all_approved(self) -> List[CorrectionPatch]:
+        """Retrieve all APPROVED patches awaiting promotion/activation."""
+        keys = await self.cache.get_keys_by_pattern(f"{self._prefix}*")
+        approved: List[CorrectionPatch] = []
+        for k in keys:
+            data = await self.cache.get(k)
+            if data:
+                status = data.get("status", "PENDING")
+                if status in (PatchStatus.APPROVED.value, PatchStatus.STAGED.value, PatchStatus.VERIFIED.value):
+                    approved.append(CorrectionPatch(**data))
+        return approved
+
+    @staticmethod
+    def _entity_matches(target: str, p_eid: str, p_ename: str = "") -> bool:
+        """Case-insensitive entity matching against entity_id and entity_name."""
+        if not target:
+            return True
+        for candidate in (p_eid, p_ename):
+            c = (candidate or "").strip().lower()
+            if c and (c == target or target in c or c in target):
+                return True
+        return False
 
     async def get_active_patches(self, entity_id: Optional[str] = None) -> List[CorrectionPatch]:
         """Retrieve ACTIVE patches that can serve in answers.
@@ -294,8 +348,8 @@ class CorrectionPatchLayer:
                     continue
                 
                 # Entity matching
-                p_eid = (p.entity_id or "").strip().lower()
-                if not target or p_eid == target or target in p_eid or p_eid in target:
+                p_ename = p.entity_name or (p.provenance.get("entity_name") if isinstance(p.provenance, dict) else "") or ""
+                if self._entity_matches(target, p.entity_id or "", p_ename):
                     active.append(p)
         
         return active
@@ -315,8 +369,10 @@ class CorrectionPatchLayer:
         for k in keys:
             data = await self.cache.get(k)
             if data:
-                e_id = (data.get("entity_id") or "").strip().lower()
-                if e_id and (e_id == target or target in e_id or e_id in target):
+                e_id = (data.get("entity_id") or "").strip()
+                prov = data.get("provenance") or {}
+                e_name = (data.get("entity_name") or (prov.get("entity_name") if isinstance(prov, dict) else "") or "").strip()
+                if self._entity_matches(target, e_id, e_name):
                     matches.append(CorrectionPatch(**data))
         return matches
 
@@ -335,10 +391,14 @@ class CorrectionPatchLayer:
             str: Resulting str instance.
         """
         modified_context = retrieval_context
+        seen_patch_ids = set()
         applied_count = 0
         for eid in entities:
             patches = await self.get_active_patches(entity_id=eid)
             for p in patches:
+                if p.patch_id in seen_patch_ids:
+                    continue
+                seen_patch_ids.add(p.patch_id)
                 notice = f"\n[CORRECTION PATCH APPLIED: {p.attribute} = {p.corrected_value} (supersedes prior context)]\n"
                 modified_context = notice + modified_context
                 applied_count += 1

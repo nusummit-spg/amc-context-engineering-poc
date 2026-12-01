@@ -12,6 +12,7 @@ import TraditionalPanel from "./panels/TraditionalPanel";
 import ContextGraphPanel from "./panels/ContextGraphPanel";
 import ComparisonSummary from "./panels/ComparisonSummary";
 import { getPromptText, copyTextToClipboard } from "../utils/promptUtils";
+import { isAdminRole } from "../data/rbac";
 
 /** Placeholder card with the shape of a result panel, shown while one is generating. */
 function PendingPanel({ kind, label }) {
@@ -82,12 +83,14 @@ export default function CompareTab({ role }) {
 
   const history = getCompareHistory(compareSessionId);
 
+  const isAdmin = isAdminRole(role);
+
   const handleClearCache = async () => {
     const ok = await clearCache();
     if (ok) {
-      pushToast("Intent Cache cleared cleanly! Next query will execute full LLM synthesis.");
+      pushToast("Intent Cache cleared for your admin account! Next query will execute fresh LLM synthesis.");
     } else {
-      pushToast("Intent Cache flushed locally.");
+      pushToast("Failed to clear Intent Cache. Admin privileges are required.");
     }
   };
 
@@ -140,15 +143,17 @@ export default function CompareTab({ role }) {
             <Plus size={15} strokeWidth={2} style={{ marginRight: 6, verticalAlign: "-2px" }} />
             New Session
           </Button>
+          {isAdmin && (
           <Button
             kind="secondary"
             disabled={isCacheClearing}
-            title="Flush in-memory and disk intent cache so next query performs fresh LLM synthesis"
+            title="Flush cached intent and semantic responses for your admin account only"
             onClick={handleClearCache}
           >
             <Trash2 size={15} strokeWidth={1.75} style={{ marginRight: 6, verticalAlign: "-2px" }} />
             {isCacheClearing ? "Flushing…" : "Clear Cache"}
           </Button>
+          )}
         </div>
       </div>
 

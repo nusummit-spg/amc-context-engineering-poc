@@ -116,9 +116,9 @@ class RepairProposalService:
         Returns:
             RepairProposal: Resulting RepairProposal instance.
         """
-        entity_id = "INF846K01DP5"  # default entity
-        attribute = "TER"
-        corrected_value = "0.82"
+        entity_id = None
+        attribute = None
+        corrected_value = None
 
         # Check ResponseFeedback if present
         if record.feedback_ref:
@@ -134,35 +134,43 @@ class RepairProposalService:
                     attribute = classification.get("attribute") or attribute
                     corrected_value = classification.get("value_mentioned") or corrected_value
 
-        # Check QueryEvidence context
-        evidence = (
-            db.query(QueryEvidence)
-            .filter(QueryEvidence.response_id == record.response_id)
-            .first()
-        )
-        if evidence and evidence.assembled_context_json:
-            assembled = evidence.assembled_context_json
-            if isinstance(assembled, list):
-                for chunk in assembled:
-                    if isinstance(chunk, dict) and chunk.get("entity_id"):
-                        entity_id = chunk["entity_id"]
-                        break
-            elif isinstance(assembled, dict):
-                sources = assembled.get("sources") or assembled.get("chunks") or []
-                if isinstance(sources, list):
-                    for chunk in sources:
-                        if isinstance(chunk, dict) and (chunk.get("entity_id") or chunk.get("document_id")):
-                            entity_id = chunk.get("entity_id") or chunk.get("document_id")
-                            break
-
-        # Check dissatisfaction evidence if available
+        # Check dissatisfaction evidence if available (correction_claims list or structured_claim)
         if record.dissatisfaction_evidence_json:
             dissatisfaction = record.dissatisfaction_evidence_json
-            if isinstance(dissatisfaction, dict) and dissatisfaction.get("structured_claim"):
-                claim = dissatisfaction["structured_claim"]
-                entity_id = claim.get("resolved_entity_id") or entity_id
-                attribute = claim.get("attribute") or attribute
-                corrected_value = claim.get("asserted_value") or corrected_value
+            if isinstance(dissatisfaction, dict):
+                claim = dissatisfaction.get("structured_claim")
+                if not claim and isinstance(dissatisfaction.get("correction_claims"), list) and dissatisfaction["correction_claims"]:
+                    claim = dissatisfaction["correction_claims"][0]
+                if isinstance(claim, dict):
+                    entity_id = claim.get("resolved_entity_id") or claim.get("entity_id") or claim.get("entity_name") or entity_id
+                    attribute = claim.get("attribute") or attribute
+                    corrected_value = claim.get("asserted_value") or claim.get("rejected_value") or corrected_value
+
+        # Check QueryEvidence context as fallback for entity_id
+        if not entity_id:
+            evidence = (
+                db.query(QueryEvidence)
+                .filter(QueryEvidence.response_id == record.response_id)
+                .first()
+            )
+            if evidence and evidence.assembled_context_json:
+                assembled = evidence.assembled_context_json
+                if isinstance(assembled, list):
+                    for chunk in assembled:
+                        if isinstance(chunk, dict) and chunk.get("entity_id"):
+                            entity_id = chunk["entity_id"]
+                            break
+                elif isinstance(assembled, dict):
+                    sources = assembled.get("sources") or assembled.get("chunks") or []
+                    if isinstance(sources, list):
+                        for chunk in sources:
+                            if isinstance(chunk, dict) and (chunk.get("entity_id") or chunk.get("document_id")):
+                                entity_id = chunk.get("entity_id") or chunk.get("document_id")
+                                break
+
+        entity_id = str(entity_id or "unknown_entity")
+        attribute = str(attribute or record.root_cause or "general")
+        corrected_value = str(corrected_value or "repair_flagged")
 
         mutation_cypher = f"""
 MATCH (e {{id: '{entity_id}'}})
@@ -244,11 +252,25 @@ RETURN e
             document_ids = [f"doc_{record.response_id}"]
 
         confidence = record.adjudication_confidence or 0.80
+        entity_id = None
+        attribute = None
+        corrected_value = None
+        if isinstance(record.dissatisfaction_evidence_json, dict):
+            claim = record.dissatisfaction_evidence_json.get("structured_claim")
+            if not claim and isinstance(record.dissatisfaction_evidence_json.get("correction_claims"), list) and record.dissatisfaction_evidence_json["correction_claims"]:
+                claim = record.dissatisfaction_evidence_json["correction_claims"][0]
+            if isinstance(claim, dict):
+                entity_id = claim.get("resolved_entity_id") or claim.get("entity_id") or claim.get("entity_name")
+                attribute = claim.get("attribute")
+                corrected_value = claim.get("asserted_value") or claim.get("rejected_value")
 
         return RepairProposal(
             proposal_id=proposal_id,
             unified_record_ref=record.response_id,
             proposal_type="vector",
+            entity_id=entity_id,
+            attribute=attribute,
+            corrected_value=str(corrected_value) if corrected_value is not None else None,
             document_ids=document_ids,
             reindex_required=True,
             confidence=confidence,

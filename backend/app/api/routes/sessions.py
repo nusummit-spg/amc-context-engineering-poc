@@ -14,6 +14,8 @@ enforcement (Phase 2 Security Remediation).
 import json
 import os
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -35,6 +37,19 @@ router = APIRouter(prefix="/sessions", tags=["sessions"])
 BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
 SESSIONS_DIR = BASE_DIR / "logs" / "chat_sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+_SESSION_LOCK_GUARD = threading.Lock()
+_SESSION_WRITE_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_session_write_lock(session_id: str) -> threading.Lock:
+    """Return a per-session lock to serialize concurrent file saves on Windows."""
+    with _SESSION_LOCK_GUARD:
+        lock = _SESSION_WRITE_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_WRITE_LOCKS[session_id] = lock
+        return lock
 
 
 class SessionItem(BaseModel):
@@ -341,19 +356,38 @@ async def save_session(
             default=str,
         )
 
-        temp_fd, temp_path = tempfile.mkstemp(
-            dir=str(SESSIONS_DIR),
-            prefix=f"{session_id}_",
-            suffix=".tmp",
-        )
-        try:
-            with open(temp_fd, "w", encoding="utf-8") as f:
-                f.write(serialized)
-            os.replace(temp_path, str(path))
-        except Exception:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-            raise
+        with _get_session_write_lock(session_id):
+            last_exc: Optional[Exception] = None
+            for attempt in range(5):
+                temp_fd, temp_path = tempfile.mkstemp(
+                    dir=str(SESSIONS_DIR),
+                    prefix=f"{session_id}_",
+                    suffix=".tmp",
+                )
+                try:
+                    with open(temp_fd, "w", encoding="utf-8") as f:
+                        f.write(serialized)
+                    os.replace(temp_path, str(path))
+                    last_exc = None
+                    break
+                except PermissionError as perm_exc:
+                    last_exc = perm_exc
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                    if attempt < 4:
+                        time.sleep(0.05)
+                except Exception:
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                    raise
+            if last_exc is not None:
+                raise last_exc
 
         return {"status": "ok", "session_id": session_id, "user_id": current_user.username, "rekeyed": False}
     except Exception as exc:

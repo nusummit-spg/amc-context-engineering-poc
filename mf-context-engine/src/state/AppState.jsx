@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from "react";
-import { DEFAULT_USER_PROFILES, ROLE_PERMISSIONS } from "../data/rbac";
+import { DEFAULT_USER_PROFILES, ROLE_PERMISSIONS, isAdminRole } from "../data/rbac";
 // NOTE: `users.json` here is cosmetic mock/display data for the RBAC admin
 // panel only — it holds no credentials and is NOT used for authentication.
 // Real sign-in goes through `loginUser()` against the Python backend, which
@@ -1437,6 +1437,9 @@ export function AppStateProvider({ children }) {
   const [backendStatus, setBackendStatus] = useState("online");
 
   const clearCache = useCallback(async () => {
+    if (!isAdminRole(activeUser?.role)) {
+      return false;
+    }
     setIsCacheClearing(true);
     try {
       await apiClearIntentCache();
@@ -1446,7 +1449,7 @@ export function AppStateProvider({ children }) {
     } finally {
       setIsCacheClearing(false);
     }
-  }, []);
+  }, [activeUser?.role]);
 
   // ── Initial Backend Sync ───────────────────────────────────────────────────
   useEffect(() => {

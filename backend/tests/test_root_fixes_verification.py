@@ -275,3 +275,159 @@ def test_aaum_policy_blocked_message_not_silent_zero():
     assert "METRIC_POLICY_BLOCKED" in rendered
     assert "Data Steward" in rendered
     assert "Showing 0 of" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_repair_engine_service_auth_and_a03_separation():
+    import httpx
+    from amc_repair.server import app as repair_app
+    from app.services.repair_integration import RepairEngineIntegration
+    from app.services.repair_service_auth import build_repair_service_headers
+
+    transport = httpx.ASGITransport(app=repair_app)
+    integration = RepairEngineIntegration(repair_service_url="http://repair-test")
+
+    # Unauthenticated POST /api/patches is rejected with 401
+    async with httpx.AsyncClient(transport=transport, base_url="http://repair-test") as raw_client:
+        unauth_res = await raw_client.post(
+            "/api/patches",
+            json={
+                "entity_id": "HDFC Top 100",
+                "attribute": "TER",
+                "canonical_value": "1.2",
+                "corrected_value": "1.5",
+                "confidence": 0.9,
+            },
+        )
+        assert unauth_res.status_code == 401
+
+        # Authenticated service headers succeed for patch create + read
+        created = await integration._create_patch_via_api(
+            client=raw_client,
+            claim={
+                "entity_id": "HDFC Top 100",
+                "attribute": "TER",
+                "rejected_value": "1.2",
+                "asserted_value": "1.5",
+                "confidence": 0.9,
+            },
+            response_id="resp_repair_auth_test",
+            approved=True,
+        )
+        assert created is not None
+        assert created["status"] == "created"
+        assert "patch_id" in created
+
+        read_headers = build_repair_service_headers(["patch_read"])
+        pending_res = await raw_client.get("/api/patches/pending", headers=read_headers)
+        assert pending_res.status_code == 200
+
+        entities_res = await raw_client.get(
+            "/api/patches/for-entities",
+            params={"entity_ids": "HDFC Top 100"},
+            headers=read_headers,
+        )
+        assert entities_res.status_code == 200
+
+        # A03 least-privilege separation: read/create service token cannot approve or run promotion batch (403)
+        approve_attempt = await raw_client.post(
+            f"/api/patches/{created['patch_id']}/approve",
+            headers=build_repair_service_headers(["patch_read", "patch_create"]),
+        )
+        assert approve_attempt.status_code == 403
+
+        batch_attempt = await raw_client.post(
+            "/api/governance/run-batch",
+            json={},
+            headers=build_repair_service_headers(["patch_read", "patch_create"]),
+        )
+        assert batch_attempt.status_code == 403
+
+
+def test_clear_intent_cache_admin_only_and_user_scoped(client, tmp_path, monkeypatch):
+    """POST /api/admin/intent-cache/clear is admin-only and invalidates only the caller's entries."""
+    import numpy as np
+    from app.engine import hyde, intent_cache, text_to_cypher
+    from app.retrieval.cache import get_semantic_cache
+
+    admin1_headers = _ensure_user_and_token("cache_admin_one", "admin")
+    admin2_headers = _ensure_user_and_token("cache_admin_two", "Compliance & Regulatory Officer")
+    fm_headers = _ensure_user_and_token("cache_fund_mgr", "Fund Manager / Portfolio Manager")
+    analyst_headers = _ensure_user_and_token("cache_analyst", "analyst")
+
+    # Isolate IntentAwareCache to temp disk so repo logs are untouched
+    isolated_icache = intent_cache.IntentAwareCache(
+        shadow_mode=False,
+        disk_path=str(tmp_path / "intent_cache_store.json"),
+    )
+    monkeypatch.setattr(intent_cache, "_cache_instance", isolated_icache)
+
+    sem_cache = get_semantic_cache()
+    sem_cache.clear()
+    hyde.clear_hyde_cache()
+    text_to_cypher.clear_cypher_cache()
+
+    vec = np.ones((1, 384), dtype=np.float32)
+
+    # Seed entries for admin_one, admin_two, and analyst
+    for uname in ("cache_admin_one", "cache_admin_two", "cache_analyst"):
+        sem_cache.store(
+            f"What is the TER of HDFC Flexi Cap for {uname}?",
+            {"answer": f"Answer for {uname}", "confidence": "high"},
+            embedder=lambda _q: vec,
+            user_id=uname,
+        )
+        isolated_icache.store(
+            query_vec=vec,
+            query_type="v2_dual_regime_taxonomy",
+            domain_intent="fund_performance",
+            query_text=f"SEBI circular check {uname}",
+            answer=f"ICache answer {uname}",
+            provenance=[],
+            confidence_label="high",
+            confidence_reason="test",
+            total_tokens=100,
+            user_id=uname,
+        )
+        hyde_key = hyde._get_cache_key(f"hyde query {uname}", user_id=uname)
+        hyde._HYDE_CACHE[hyde_key] = (f"doc {uname}", 1e12)
+        cypher_key = text_to_cypher._get_cypher_cache_key(
+            f"cypher query {uname}", set(), user_id=uname
+        )
+        text_to_cypher._CYPHER_CACHE[cypher_key] = f"MATCH (n) RETURN '{uname}'"
+
+    # Non-admin users are rejected with 403 and must not clear any cache
+    for non_admin_hdrs in (fm_headers, analyst_headers):
+        res_forbidden = client.post("/api/admin/intent-cache/clear", headers=non_admin_hdrs)
+        assert res_forbidden.status_code == 403
+
+    assert sem_cache.lookup("What is the TER of HDFC Flexi Cap for cache_admin_one?", embedder=lambda _q: vec, user_id="cache_admin_one") is not None
+
+    # Admin one clears intent cache -> only cache_admin_one is cleared
+    res = client.post("/api/admin/intent-cache/clear", headers=admin1_headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "cleared"
+    assert body["scope"] == "user"
+    assert body["user"] == "cache_admin_one"
+    assert body["entries_cleared"] >= 4
+
+    # cache_admin_one entries are gone
+    assert sem_cache.lookup("What is the TER of HDFC Flexi Cap for cache_admin_one?", embedder=lambda _q: vec, user_id="cache_admin_one") is None
+    assert isolated_icache.fingerprint_probe("SEBI circular check cache_admin_one", user_id="cache_admin_one") is None
+    assert hyde._get_cache_key("hyde query cache_admin_one", user_id="cache_admin_one") not in hyde._HYDE_CACHE
+    assert text_to_cypher._get_cypher_cache_key("cypher query cache_admin_one", set(), user_id="cache_admin_one") not in text_to_cypher._CYPHER_CACHE
+
+    # Other admin (cache_admin_two) and non-admin (cache_analyst) entries remain intact
+    for survivor in ("cache_admin_two", "cache_analyst"):
+        assert sem_cache.lookup(f"What is the TER of HDFC Flexi Cap for {survivor}?", embedder=lambda _q: vec, user_id=survivor) is not None
+        assert isolated_icache.fingerprint_probe(f"SEBI circular check {survivor}", user_id=survivor) is not None
+        assert hyde._get_cache_key(f"hyde query {survivor}", user_id=survivor) in hyde._HYDE_CACHE
+        assert text_to_cypher._get_cypher_cache_key(f"cypher query {survivor}", set(), user_id=survivor) in text_to_cypher._CYPHER_CACHE
+
+    # Clean up test entries
+    sem_cache.clear()
+    hyde.clear_hyde_cache()
+    text_to_cypher.clear_cypher_cache()
+    # Keep admin2_headers referenced to verify it stays valid
+    assert admin2_headers["Authorization"].startswith("Bearer ")

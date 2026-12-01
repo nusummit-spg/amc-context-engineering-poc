@@ -511,16 +511,23 @@ class CorrectionPatchLayer:
         return patches
 
     def get_patches_for_entity(self, entity_id: str) -> List[CorrectionPatch]:
-        """Retrieve patches for entity.
-
-        Args:
-            entity_id (str): Unique identifier of the entity.
-
-        Returns:
-            List[CorrectionPatch]: List of resulting items or records.
-        """
+        """Retrieve patches matching entity_id or provenance entity_name (case-insensitive)."""
+        target = (entity_id or "").strip().lower()
+        if not target:
+            return []
         all_p = self.get_all_patches()
-        return [p for p in all_p if p.entity_id.strip().lower() == entity_id.strip().lower()]
+        matched: List[CorrectionPatch] = []
+        for p in all_p:
+            p_eid = (p.entity_id or "").strip().lower()
+            p_ename = ""
+            if isinstance(p.provenance, dict):
+                p_ename = str(p.provenance.get("entity_name") or "").strip().lower()
+            if (
+                p_eid == target
+                or (p_ename and (p_ename == target or target in p_ename or p_ename in target))
+            ):
+                matched.append(p)
+        return matched
 
     def get_all_pending(self) -> List[CorrectionPatch]:
         """Retrieve all pending.
@@ -553,25 +560,25 @@ class CorrectionPatchLayer:
         for entity_id in entities:
             if not entity_id:
                 continue
-            for attribute in self.CHECKABLE_ATTRIBUTES:
-                patch = self.get_correction(entity_id, attribute)
-                if patch and patch.patch_id not in found_patches:
-                    # W18-04 FIX: Use is_serving_eligible instead of patch.approved
-                    # This ensures patch is ACTIVE + has verified receipt + not revoked
-                    if not is_serving_eligible(patch, tenant="default"):
-                        continue
-                    found_patches.add(patch.patch_id)
-                    block = (
-                        f"\n[CORRECTION - {patch.attribute}]\n"
-                        f"Entity: {patch.entity_id}\n"
-                        f"Corrected Value: {patch.corrected_value}\n"
-                        f"Original Value: {patch.canonical_value}\n"
-                        f"Confidence: {patch.confidence:.2f}\n"
-                        f"Approved: Yes\n"
-                        f"Source: {patch.provenance.get('source', 'Governance Review')}\n"
-                        f"Created: {patch.created_at}\n"
-                    )
-                    correction_blocks.append(block)
+            for patch in self.get_patches_for_entity(entity_id):
+                if patch.patch_id in found_patches:
+                    continue
+                # W18-04 FIX: Use is_serving_eligible instead of patch.approved
+                # This ensures patch is ACTIVE + has verified receipt + not revoked
+                if not is_serving_eligible(patch, tenant="default"):
+                    continue
+                found_patches.add(patch.patch_id)
+                block = (
+                    f"\n[CORRECTION - {patch.attribute}]\n"
+                    f"Entity: {patch.entity_id}\n"
+                    f"Corrected Value: {patch.corrected_value}\n"
+                    f"Original Value: {patch.canonical_value}\n"
+                    f"Confidence: {patch.confidence:.2f}\n"
+                    f"Approved: Yes\n"
+                    f"Source: {patch.provenance.get('source', 'Governance Review')}\n"
+                    f"Created: {patch.created_at}\n"
+                )
+                correction_blocks.append(block)
 
         if not correction_blocks:
             return retrieval_context

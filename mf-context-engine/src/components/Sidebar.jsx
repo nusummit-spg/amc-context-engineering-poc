@@ -27,7 +27,7 @@ import {
 } from "lucide-react";
 import { useAppState } from "../state/AppState";
 import { useToast } from "./widgets/Toast";
-import { ROLE_PERMISSIONS } from "../data/rbac";
+import { ROLE_PERMISSIONS, isAdminRole } from "../data/rbac";
 import { formatSidebarSessions } from "../utils/chatSessionUtils";
 import { FEATURES } from "../config/features";
 import { isPilotMode } from "../utils/pilotSources";
@@ -80,7 +80,7 @@ export default function Sidebar() {
 
   const role = activeUser?.role || "Compliance & Regulatory Officer";
   const perms = ROLE_PERMISSIONS[role] || {};
-  const canAdmin = perms.can_view_admin_panel ?? false;
+  const canAdmin = isAdminRole(role);
   const canCompare = perms.can_access_compare_tab ?? true;
   const canAnalytics = perms.can_access_analytics_tab ?? true;
 
@@ -120,9 +120,9 @@ export default function Sidebar() {
   const handleClearCache = async () => {
     const ok = await clearCache();
     if (ok) {
-      pushToast("Intent Cache cleared cleanly! Next query will execute full LLM synthesis.");
+      pushToast("Intent Cache cleared for your admin account! Next query will execute fresh LLM synthesis.");
     } else {
-      pushToast("Intent Cache flushed locally.");
+      pushToast("Failed to clear Intent Cache. Admin privileges are required.");
     }
     setIsAccountMenuOpen(false);
   };
@@ -474,13 +474,13 @@ export default function Sidebar() {
 
             <div className="cg-popover-divider" />
 
-            {!pilot && (
+            {canAdmin && !pilot && (
             <button
               type="button"
               className="cg-popover-item"
               onClick={handleClearCache}
               disabled={isCacheClearing}
-              title="Flush in-memory and disk intent cache so next query executes fresh LLM synthesis"
+              title="Flush cached intent and semantic responses for your admin account only"
             >
               <span className="cg-popover-item-icon"><Zap size={16} strokeWidth={1.75} /></span>
               <span>{isCacheClearing ? "Flushing Cache..." : "Clear Intent Cache"}</span>

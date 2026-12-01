@@ -121,10 +121,10 @@ export default function AdminAuditTab() {
     setActionLoading("clear_all");
     setFeedback(null);
     try {
-      await clearIntentCache();
+      const resp = await clearIntentCache();
       setFeedback({
         type: "success",
-        message: "All Intent Cache partitions and semantic cache layers have been flushed cleanly.",
+        message: resp?.message || "Your user-scoped Intent Cache and semantic cache layers have been flushed cleanly.",
       });
       setConfirmClear(false);
       await loadCacheStats();
@@ -181,9 +181,9 @@ export default function AdminAuditTab() {
           </div>
           <div style={{ minWidth: 130 }}>
             {!confirmClear ? (
-              <Button kind="secondary" fullWidth onClick={() => setConfirmClear(true)} disabled={actionLoading === "clear_all"}>
+              <Button kind="secondary" fullWidth onClick={() => setConfirmClear(true)} disabled={actionLoading === "clear_all"} title="Flush cached intent and semantic responses for your admin account only">
                 <Trash2 size={15} strokeWidth={1.75} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                Clear All
+                Clear My Cache
               </Button>
             ) : (
               <Button kind="danger" fullWidth onClick={handleClearAll} disabled={actionLoading === "clear_all"}>

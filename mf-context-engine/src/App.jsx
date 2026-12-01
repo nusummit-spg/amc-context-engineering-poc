@@ -19,7 +19,7 @@ import MultiRegionPage from "./views/pages/MultiRegionPage";
 import GovernancePage from "./views/pages/GovernancePage";
 import LoginScreen from "./components/auth/LoginScreen";
 import { useAppState } from "./state/AppState";
-import { ROLE_PERMISSIONS } from "./data/rbac";
+import { ROLE_PERMISSIONS, isAdminRole } from "./data/rbac";
 import { FEATURES } from "./config/features";
 
 function AdminView() {
@@ -62,7 +62,7 @@ export default function App() {
 
   const canCompare = perms.can_access_compare_tab ?? true;
   const canAnalytics = perms.can_access_analytics_tab ?? true;
-  const canAdmin = perms.can_view_admin_panel ?? false;
+  const canAdmin = isAdminRole(role);
 
   const tabNames = [{ label: "Chat", icon: MessageCircle }];
   if (canCompare) tabNames.push({ label: "Compare", icon: Scale });

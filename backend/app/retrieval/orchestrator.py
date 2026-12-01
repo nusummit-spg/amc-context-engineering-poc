@@ -160,10 +160,10 @@ class RetrievalOrchestrator:
         self._corpus_version = getattr(self._settings, "active_corpus_version", "v2_baseline_20260814")
         self._planner = get_planner()
 
-        # Microservices service clients (only if microservices mode enabled)
+        # Service clients (microservices mode OR configured repair_service_url)
         self._repair_client = None
         self._repair_circuit_breaker = None
-        if getattr(self._settings, "microservices_mode", False):
+        if getattr(self._settings, "microservices_mode", False) or getattr(self._settings, "repair_service_url", None):
             try:
                 from app.services.repair_client import RepairServiceClient
                 from app.services.circuit_breaker import CircuitBreaker
@@ -361,8 +361,8 @@ class RetrievalOrchestrator:
         if not entity_ids:
             return context_text, applied
 
-        # 1. Microservices mode: call repair service over HTTP
-        if getattr(self._settings, "microservices_mode", False) and self._repair_client:
+        # 1. Microservices mode (or explicit repair service client): call repair service over HTTP
+        if self._repair_client and (getattr(self._settings, "microservices_mode", False) or getattr(self._settings, "repair_service_url", None)):
             try:
                 if self._repair_circuit_breaker:
                     patches = await self._repair_circuit_breaker.call(
@@ -376,15 +376,20 @@ class RetrievalOrchestrator:
 
                 if patches:
                     correction_blocks = []
+                    seen_ms_ids = set()
                     for p in patches:
                         # G02-T13 / G10-T03 / W1.1-11 CONTAINMENT:
                         # Only ACTIVE, explicitly approved patches may influence answers
-                        # Exclude PENDING, DRAFT, STAGED, CONFLICTED patches
                         patch_status = p.get("status", "UNKNOWN")
                         if patch_status != "ACTIVE":
                             continue  # Pending patches excluded from serving
                         if not p.get("approved", False):
                             continue  # Require explicit human approval flag
+                        pid = p.get("patch_id")
+                        if pid and pid in seen_ms_ids:
+                            continue
+                        if pid:
+                            seen_ms_ids.add(pid)
                         
                         # Additional safety: check confidence for approved patches
                         conf = p.get("confidence", 1.0)
@@ -393,20 +398,21 @@ class RetrievalOrchestrator:
                             val = p.get("corrected_value", "")
                             orig = p.get("canonical_value") or p.get("original_value", "")
                             applied.append({
+                                "patch_id": pid,
                                 "entity_id": p.get("entity_id", ""),
                                 "attribute": attr,
                                 "original": orig,
                                 "corrected": val,
                                 "confidence": conf,
-                                "status": patch_status,  # Track patch status for audit
+                                "status": patch_status,
                             })
                             correction_blocks.append(
                                 f"\n[CORRECTION PATCH APPLIED: {attr} = {val} (supersedes prior context)]\n"
                             )
                     if correction_blocks:
                         context_text = "".join(correction_blocks) + context_text
-                    log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d patches from repair service: %s", len(applied), [a['attribute'] for a in applied])
-                    return context_text, applied
+                        log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d patches from repair service: %s", len(applied), [a['attribute'] for a in applied])
+                        return context_text, applied
 
             except Exception as exc:
                 from app.services.circuit_breaker import CircuitBreakerOpen
@@ -425,18 +431,23 @@ class RetrievalOrchestrator:
                 all_patches.extend(patches)
 
             if all_patches:
+                seen_local_ids = set()
                 for p in all_patches:
                     # G02-T13 / G10-T03 / W1.1-11 CONTAINMENT:
                     # Only ACTIVE, explicitly approved patches may influence answers
-                    patch_status = getattr(p, "status", "UNKNOWN")
+                    patch_status = p.status.value if hasattr(p.status, "value") else getattr(p, "status", "UNKNOWN")
                     if patch_status != "ACTIVE":
                         continue  # Exclude PENDING, DRAFT, STAGED, CONFLICTED
                     if not getattr(p, "approved", False):
                         continue  # Require explicit human approval flag
+                    if p.patch_id in seen_local_ids:
+                        continue
+                    seen_local_ids.add(p.patch_id)
                     
                     # Additional safety: check confidence
                     if p.confidence >= 0.70:
                         applied.append({
+                            "patch_id": p.patch_id,
                             "entity_id": p.entity_id,
                             "attribute": p.attribute,
                             "original": p.canonical_value if p.canonical_value is not None else p.original_value,
@@ -444,13 +455,12 @@ class RetrievalOrchestrator:
                             "confidence": p.confidence,
                             "status": patch_status,
                         })
-                # G10-T03: Pass only ACTIVE approved patches to context application
-                # Note: apply_patches_to_context may need update to respect status filter
-                context_text = await repair_engine.patch_layer.apply_patches_to_context(
-                    entity_ids, context_text
-                )
-                log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d ACTIVE patches from local repair engine: %s", len(applied), [a['attribute'] for a in applied])
-                return context_text, applied
+                if applied:
+                    context_text = await repair_engine.patch_layer.apply_patches_to_context(
+                        entity_ids, context_text
+                    )
+                    log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d ACTIVE patches from local repair engine: %s", len(applied), [a['attribute'] for a in applied])
+                    return context_text, applied
 
         except Exception as exc:
             log_step_debug(logger, "REPAIR_LOCAL_NOTICE", "Local repair engine patch notice: %s, falling back to shadow graph", exc)
@@ -458,21 +468,67 @@ class RetrievalOrchestrator:
         # 3. Final local fallback: app.graph.correction_patch_layer
         # G10-T03: Even in fallback, only ACTIVE approved patches should apply
         try:
-            from app.graph.correction_patch_layer import get_correction_patch_layer
+            from app.graph.correction_patch_layer import get_correction_patch_layer, is_serving_eligible
             patch_layer = get_correction_patch_layer()
-            
-            # Note: apply_patches_to_context internally filters by patch.approved
-            # but does not check patch.status. We document this for future hardening.
-            # TODO(W1.1-13): Add status field to CorrectionPatch and enforce ACTIVE filter
+            seen_fb_ids = set()
+            for eid in entity_ids:
+                for p in patch_layer.get_patches_for_entity(eid):
+                    if p.patch_id not in seen_fb_ids and is_serving_eligible(p, tenant="default"):
+                        seen_fb_ids.add(p.patch_id)
+                        applied.append({
+                            "patch_id": p.patch_id,
+                            "entity_id": p.entity_id,
+                            "attribute": p.attribute,
+                            "original": p.canonical_value,
+                            "corrected": p.corrected_value,
+                            "confidence": p.confidence,
+                            "status": p.status.value if hasattr(p.status, "value") else str(p.status),
+                        })
             context_text = patch_layer.apply_patches_to_context(
                 entities=entity_ids,
                 retrieval_context=context_text
             )
-            log_step_debug(logger, "PATCH_FALLBACK", "Applied fallback patch layer for entities: %s", entity_ids)
+            log_step_debug(logger, "PATCH_FALLBACK", "Applied fallback patch layer for entities: %s (%d active)", entity_ids, len(applied))
         except Exception as patch_exc:
             log_step_debug(logger, "CORRECTION_PATCH_NOTICE", "Correction patch layer notice: %s", patch_exc)
 
         return context_text, applied
+
+    @staticmethod
+    def _is_empty_or_citation_only(text: Optional[str]) -> bool:
+        """Return True if text has no substantive prose beyond bracketed citations."""
+        if not text or not isinstance(text, str):
+            return True
+        without_citations = re.sub(r"\[\d+\]", "", text).strip()
+        return not bool(without_citations)
+
+    @staticmethod
+    def _collect_patch_entity_keys(
+        resolved_entities: list,
+        intent: Optional[QueryIntent],
+        chunks: Optional[list] = None,
+    ) -> list[str]:
+        """Collect unique entity and document identifiers for correction patch lookup."""
+        entity_keys: list[str] = []
+        if resolved_entities:
+            for ent in resolved_entities:
+                for attr in ("isin", "dedup_key", "name"):
+                    val = getattr(ent, attr, None)
+                    if val:
+                        entity_keys.append(val)
+        if intent and getattr(intent, "entities_mentioned", None):
+            entity_keys.extend(intent.entities_mentioned)
+        if chunks:
+            for c in chunks:
+                for attr in ("document_id", "document_title"):
+                    val = getattr(c, attr, None)
+                    if val:
+                        entity_keys.append(val)
+                        stem = os.path.splitext(str(val))[0]
+                        if stem and stem != val:
+                            entity_keys.append(stem)
+        seen: set[str] = set()
+        return [k for k in entity_keys if k and not (k in seen or seen.add(k))]
 
     def _populate_tabular_aggregation_facts(
         self,
@@ -1353,19 +1409,7 @@ class RetrievalOrchestrator:
         # Step 7.5 — Track 6: Apply Correction Patch Layer (Shadow Graph / Microservices)
         applied_corrections = []
         try:
-            entity_keys = []
-            if resolved_entities:
-                for ent in resolved_entities:
-                    if hasattr(ent, "isin") and ent.isin:
-                        entity_keys.append(ent.isin)
-                    if hasattr(ent, "dedup_key") and ent.dedup_key:
-                        entity_keys.append(ent.dedup_key)
-                    if hasattr(ent, "name") and ent.name:
-                        entity_keys.append(ent.name)
-            if intent.entities_mentioned:
-                entity_keys.extend(intent.entities_mentioned)
-            seen_e = set()
-            unique_entity_keys = [e for e in entity_keys if e and not (e in seen_e or seen_e.add(e))]
+            unique_entity_keys = self._collect_patch_entity_keys(resolved_entities, intent, chunks)
             if unique_entity_keys:
                 base_text = context.context_text or ""
                 context.context_text, applied_corrections = await self._apply_correction_patches(
@@ -1714,7 +1758,7 @@ class RetrievalOrchestrator:
         except Exception as exc:
             logger.debug("Cache lookup notice: %s", exc)
 
-        if cached_entry and cached_entry.get("cache_hit"):
+        if cached_entry and cached_entry.get("cache_hit") and not self._is_empty_or_citation_only(cached_entry.get("answer")):
             log_step_info(logger, "STREAM_CACHE_HIT", "Streaming from semantic cache: '%s'", query)
             cached_intent = cached_entry.get("intent", {})
             yield {
@@ -1854,6 +1898,8 @@ class RetrievalOrchestrator:
                         "serving_engine": "v2_streaming",
                         "corpus_version": self._corpus_version,
                         "cache_hit": False,
+                        "cache_kind": fast_resp.trace.cache_kind if fast_resp.trace else "fast_path",
+                        "patches_applied": 1 if (fast_resp.trace and fast_resp.trace.cache_kind == "fast_path_patch") else 0,
                         "request_total_ms": stream_total_ms,
                         "quality_gate_passed": True,
                     },
@@ -2182,14 +2228,38 @@ class RetrievalOrchestrator:
             yield {"type": "error", "message": f"Context assembly error: {exc}", "recoverable": True}
         t_assembly_ms = (time.perf_counter() - t_asm_start) * 1000
 
+        # ── Step 7.5: Apply verified ACTIVE correction patches ───────────
+        applied_corrections: list[dict] = []
+        if context:
+            try:
+                unique_entity_keys = self._collect_patch_entity_keys(resolved_entities, intent, chunks)
+                if unique_entity_keys:
+                    base_text = context.context_text or ""
+                    context.context_text, applied_corrections = await self._apply_correction_patches(
+                        entity_ids=unique_entity_keys,
+                        context_text=base_text,
+                    )
+                    if applied_corrections:
+                        context.passed_quality_gate = True
+                        context.quality_score = max(getattr(context, "quality_score", 0.0), 0.95)
+                        log_step_info(
+                            logger,
+                            "REPAIR_PATCH_INJECTION",
+                            "Step 8b: Streaming injected %d verified correction patches into context",
+                            len(applied_corrections),
+                        )
+            except Exception as patch_exc:
+                log_step_debug(logger, "REPAIR_PATCH_NOTICE", "Stream correction patch notice: %s", patch_exc)
+
         # ── Step 8: LLM streaming synthesis ──────────────────────────────
         t_gen_start = time.perf_counter()
         chunk_index = 0
         full_answer = ""
-        # W40: with the numeric guardrail on, hold LLM chunks and release only the guarded text. In enforce mode
-        # VerifiedOrchestratorFence29 buffers frames until the end anyway, so users see no added latency.
+        # W40: with the numeric guardrail or active correction patches, buffer chunks until verified/rewritten.
         from app.retrieval.structured_path40 import numeric_guard_enabled
-        hold_for_guard = numeric_guard_enabled()
+        guard_active = numeric_guard_enabled()
+        hold_for_guard = guard_active or bool(applied_corrections)
+        synthesized_ok = True
         try:
             from app.prompts import get_prompt
             prompt_obj = None
@@ -2212,41 +2282,84 @@ class RetrievalOrchestrator:
         except Exception as exc:
             log_step_warning(logger, "STREAM_SYNTHESIS_WARN", "LLM streaming synthesis failed: %s", exc)
             yield {"type": "error", "message": f"Streaming synthesis error, attempting fallback: {exc}", "recoverable": True}
+
+        # Fallback to non-streaming / extractive synthesis when stream raised OR yielded empty text
+        if self._is_empty_or_citation_only(full_answer):
+            log_step_warning(logger, "STREAM_EMPTY_FALLBACK", "Streaming synthesis produced empty text; invoking non-streaming fallback")
             try:
                 if context:
                     synth = await self._synthesizer.synthesize(effective_query, context)
-                    fallback_text = synth.answer or ""
-                    if not hold_for_guard:
-                        for idx, word in enumerate(fallback_text.split()):
-                            full_answer += word + " "
-                            yield {"type": "answer_chunk", "text": word + " ", "index": chunk_index + idx}
-                    full_answer = fallback_text
+                    if "offline fallback" in (getattr(synth, "compliance_note", None) or "").lower():
+                        synthesized_ok = False
+                    fallback_text = (synth.answer or "").strip()
+                    if not self._is_empty_or_citation_only(fallback_text):
+                        full_answer = fallback_text
+                        if not hold_for_guard:
+                            for word in fallback_text.split():
+                                yield {"type": "answer_chunk", "text": word + " ", "index": chunk_index}
+                                chunk_index += 1
             except Exception as fallback_exc:
                 log_step_error(logger, "STREAM_SYNTHESIS_ERROR", "Fallback synthesis also failed: %s", fallback_exc)
                 yield {"type": "error", "message": "Unable to generate answer", "recoverable": False}
 
         generation_ms = (time.perf_counter() - t_gen_start) * 1000
         total_ms = round((time.perf_counter() - t0) * 1000, 2)
-        
+
         # Strip code fences from streamed answer if the model enclosed it
         full_answer_clean = full_answer.strip()
-        import re
         if full_answer_clean.startswith("```"):
             full_answer_clean = re.sub(r"^```(?:markdown|html)?\s*\n?([\s\S]*?)\n?```$", r"\1", full_answer_clean).strip()
 
-        if not re.search(r"\[\d+\]", full_answer_clean) and context and context.sources:
+        # Last-resort extractive guarantee: never deliver bare "[1] [2]" citation markers without answer prose
+        if self._is_empty_or_citation_only(full_answer_clean):
+            synthesized_ok = False
+            snippets = [
+                (getattr(s, "verbatim_text", "") or getattr(s, "snippet", "")).strip()
+                for s in (context.sources[:3] if context and context.sources else [])
+                if (getattr(s, "verbatim_text", "") or getattr(s, "snippet", "")).strip()
+            ]
+            if snippets:
+                full_answer_clean = (
+                    "Based on the retrieved context, here are the most relevant excerpts:\n\n"
+                    + "\n\n".join(f"- {snip} [{idx + 1}]" for idx, snip in enumerate(snippets))
+                )
+            else:
+                full_answer_clean = "Unable to generate a grounded answer from the available context."
+            if not hold_for_guard:
+                for word in full_answer_clean.split():
+                    yield {"type": "answer_chunk", "text": word + " ", "index": chunk_index}
+                    chunk_index += 1
+        elif not re.search(r"\[\d+\]", full_answer_clean) and context and context.sources:
             cite_markers = " ".join(f"[{s.source_index}]" for s in context.sources[:min(2, len(context.sources))])
             full_answer_clean = f"{full_answer_clean} {cite_markers}".strip()
 
+        # Step 8c — Post-Synthesis Patch Guardrail Rewriter for verified ACTIVE patches
+        if applied_corrections and full_answer_clean:
+            try:
+                from app.evaluation.patch_guardrail import get_patch_guardrail_rewriter
+                rewriter = get_patch_guardrail_rewriter()
+                rewritten_synth, was_rewritten = rewriter.enforce_patches(
+                    synthesis=SynthesisOutput(answer=full_answer_clean, confidence="high"),
+                    applied_patches=applied_corrections,
+                    query=effective_query,
+                )
+                if was_rewritten and rewritten_synth.answer:
+                    full_answer_clean = rewritten_synth.answer
+                    log_step_info(logger, "PATCH_GUARDRAIL", "Step 10b: Stream enforced verified errata patch values for '%s'", effective_query)
+            except Exception as gr_exc:
+                log_step_debug(logger, "PATCH_GUARDRAIL_NOTICE", "Stream patch guardrail notice: %s", gr_exc)
+
         if hold_for_guard:
-            from app.retrieval.composer40 import abstention_text, numeric_guardrail
-            guarded, dropped = numeric_guardrail(full_answer_clean,
-                                                 [context.context_text if context else ""], effective_query)
-            if dropped:
-                log_step_warning(logger, "NUMERIC_GUARDRAIL", "W40 guardrail removed %d unsupported sentence(s)", dropped)
-            full_answer_clean = guarded if len(guarded) >= 5 else abstention_text("UNGROUNDED_NUMBER", None)
-            for idx, line in enumerate(full_answer_clean.split("\n")):
-                yield {"type": "answer_chunk", "text": line + "\n", "index": chunk_index + idx}
+            if guard_active:
+                from app.retrieval.composer40 import abstention_text, numeric_guardrail
+                guarded, dropped = numeric_guardrail(full_answer_clean,
+                                                     [context.context_text if context else ""], effective_query)
+                if dropped:
+                    log_step_warning(logger, "NUMERIC_GUARDRAIL", "W40 guardrail removed %d unsupported sentence(s)", dropped)
+                full_answer_clean = guarded if len(guarded) >= 5 else abstention_text("UNGROUNDED_NUMBER", None)
+            for line in full_answer_clean.split("\n"):
+                yield {"type": "answer_chunk", "text": line + "\n", "index": chunk_index}
+                chunk_index += 1
 
         # ── Compute generation latency ──────────────────────────────────
         if generation_ms <= 0:
@@ -2313,7 +2426,7 @@ class RetrievalOrchestrator:
             stream_metrics = []
 
         # ── Cache the streamed answer ─────────────────────────────────────
-        if full_answer_clean and context:
+        if synthesized_ok and not self._is_empty_or_citation_only(full_answer_clean) and context:
             try:
                 cache.store(
                     effective_query,
@@ -2360,7 +2473,7 @@ class RetrievalOrchestrator:
             "vector_hits_raw": len(chunks),
             "vector_bypassed": bool(intent and intent.query_type == QueryType.AGGREGATE_RANKING and not chunks),
             "cache_hit": False,
-            "patches_applied": 0,
+            "patches_applied": len(applied_corrections),
             "quality_gate_passed": quality_gate_passed,
             "llm_model": getattr(self._synthesizer, "_model", "default"),
             "input_tokens": in_toks,
@@ -2392,6 +2505,7 @@ class RetrievalOrchestrator:
                 "output_tokens": out_toks,
                 "tokens_total": in_toks + out_toks,
                 "chunks_streamed": chunk_index,
+                "patches_applied": len(applied_corrections),
                 "quality_score": quality_score,
                 "quality_gate_passed": quality_gate_passed,
                 "cross_validation_ledger": stream_cv_report,

@@ -119,13 +119,16 @@ class IntentClassifier:
             tuple[bool, str]: Resulting tuple[bool, str] instance.
         """
         query_lower = query.lower()
+        import re as _re
         agg_patterns = {
             "sum": ["total aum", "total assets", "combined aum", "sum of", "total amount"],
             "count": ["total number", "how many", "number of", "count of", "all the schemes", "all schemes"],
             "avg": ["average", "mean", "typical"],
-            "ranking": ["top 5", "top 10", "top ", "best performing", "worst performing", "highest aum", "highest nav", "lowest nav", "ranked"],
+            "ranking": ["top 5", "top 10", "best performing", "worst performing", "highest aum", "highest nav", "lowest nav", "ranked"],
         }
         for agg_type, patterns in agg_patterns.items():
             if any(p in query_lower for p in patterns):
                 return True, agg_type
+        if _re.search(r"\btop\s+\d{1,2}\s+(?:funds?|schemes?|amcs?|mutual\s+funds?|etfs?|performers?|holdings?)\b", query_lower):
+            return True, "ranking"
         return False, ""

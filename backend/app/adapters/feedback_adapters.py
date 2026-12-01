@@ -172,10 +172,10 @@ class AMCDatabaseAdapter(AbstractDatabaseAdapter):
             if source == dm.FeedbackSource.PASSIVE:
                 feedback_type = dm.FeedbackType.SILENT_ACCEPT
             else:
-                correction_signals = {"F01", "F02", "F03", "F04"}
+                correction_signals = {"F01", "F02", "F03", "F04", "F05", "F06", "F07", "F08"}
                 has_corr_cat = bool(row.selected_categories and any(c in correction_signals for c in row.selected_categories))
                 text_lower = (row.feedback_text or "").lower()
-                has_corr_text = any(w in text_lower for w in ["should be", "is actually", "instead of", "not", "wrong", "incorrect", "correction"])
+                has_corr_text = any(w in text_lower for w in ["should be", "is actually", "instead of", "not", "wrong", "incorrect", "correction", "is "])
 
                 if has_corr_cat or has_corr_text:
                     feedback_type = dm.FeedbackType.CORRECTION
@@ -194,7 +194,7 @@ class AMCDatabaseAdapter(AbstractDatabaseAdapter):
                     if claim:
                         entity_name = claim.entity_name
                         corrections = {
-                            "entity_id": claim.entity_id,
+                            "entity_id": claim.entity_id or claim.entity_name,
                             "entity_name": claim.entity_name,
                             "attribute": claim.attribute,
                             "asserted_value": claim.asserted_value,

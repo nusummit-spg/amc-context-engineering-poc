@@ -756,23 +756,30 @@ def submit_feedback(
                     feedback_text=feedback_text_clean,
                     original_query=payload.query_text
                 )
-                if claim and claim.resolved_entity_id and claim.attribute and claim.asserted_value:
+                if claim and (claim.resolved_entity_id or claim.entity_candidates) and claim.attribute and claim.asserted_value:
+                    target_eid = claim.resolved_entity_id or claim.entity_candidates[0]
+                    target_ename = claim.resolved_entity_name or (claim.entity_candidates[0] if claim.entity_candidates else target_eid)
                     patch_layer = get_correction_patch_layer()
                     patch_layer.add_correction(
-                        entity_id=claim.resolved_entity_id,
+                        entity_id=target_eid,
                         attribute=claim.attribute,
                         canonical_value=claim.rejected_value or "canonical",
                         corrected_value=claim.asserted_value,
                         confidence=claim.confidence,
                         provenance={
                             "feedback_id": feedback_id,
-                            "actor_id": payload.actor_id,
+                            "response_id": payload.response_id,
+                            "actor_id": effective_actor_id,
+                            "proposer_username": effective_actor_id,
+                            "proposer_id": effective_actor_id,
+                            "entity_name": target_ename,
+                            "query_text": payload.query_text or effective_query_for_issue,
                             "source": "User Feedback Submission"
                         },
                         approved=False
                     )
                     logger.info("Auto-registered correction patch for %s.%s = %s",
-                                claim.resolved_entity_id, claim.attribute, claim.asserted_value)
+                                target_eid, claim.attribute, claim.asserted_value)
             except Exception as claim_exc:
                 logger.debug("Structured claim extraction notice: %s", claim_exc)
 

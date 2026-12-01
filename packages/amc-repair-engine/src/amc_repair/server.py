@@ -103,7 +103,9 @@ def get_repair_engine() -> RepairEngine:
 # ── Request/Response Models ───────────────────────────────────
 
 class CreatePatchRequest(BaseModel):
+    patch_id: Optional[str] = None
     entity_id: Optional[str] = "unknown_entity"
+    entity_name: Optional[str] = None
     attribute: Optional[str] = "general"
     canonical_value: Any = None
     corrected_value: Any = None
@@ -188,11 +190,17 @@ async def create_patch(
                 request.entity_id
             )
 
-        # Add proposer identity to provenance
-        provenance = request.provenance or {}
-        provenance["proposer_id"] = user.user_id or user.username
-        provenance["proposer_username"] = user.username
-        provenance["tenant_id"] = user.tenant_id or "default"
+        # Add proposer identity to provenance (preserve human actor when submitted via trusted service)
+        provenance = dict(request.provenance or {})
+        human_proposer = provenance.get("proposer_username") or provenance.get("actor_id")
+        if user.is_service:
+            provenance["service_username"] = user.username
+            provenance["proposer_username"] = human_proposer or user.username
+            provenance["proposer_id"] = provenance.get("proposer_id") or human_proposer or user.user_id or user.username
+        else:
+            provenance["proposer_id"] = user.user_id or user.username
+            provenance["proposer_username"] = user.username
+        provenance["tenant_id"] = provenance.get("tenant_id") or user.tenant_id or "default"
         provenance["is_service"] = user.is_service
 
         patch_id = await engine.add_correction(
@@ -202,7 +210,9 @@ async def create_patch(
             corrected_value=request.corrected_value,
             confidence=request.confidence,
             provenance=provenance,
-            approved=False  # Always false on creation
+            approved=False,  # Always false on creation
+            patch_id=request.patch_id,
+            entity_name=request.entity_name or provenance.get("entity_name"),
         )
         
         log_step_info(
@@ -278,10 +288,12 @@ async def get_pending_patches(user: RepairUser = Depends(get_current_user)):
                 {
                     "patch_id": p.patch_id,
                     "entity_id": p.entity_id,
+                    "entity_name": p.entity_name or (p.provenance.get("entity_name") if isinstance(p.provenance, dict) else None),
                     "attribute": p.attribute,
                     "canonical_value": p.canonical_value if p.canonical_value is not None else p.original_value,
                     "corrected_value": p.corrected_value,
                     "confidence": p.confidence,
+                    "status": p.status.value if hasattr(p.status, "value") else str(p.status),
                     "provenance": p.provenance,
                     "created_at": p.created_at,
                     "expires_at": p.expires_at
@@ -294,6 +306,42 @@ async def get_pending_patches(user: RepairUser = Depends(get_current_user)):
         raise
     except Exception as exc:
         log_step_error(logger, "PATCH_PENDING_ERROR", "Get pending patches error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/patches/approved")
+async def get_approved_patches(user: RepairUser = Depends(get_current_user)):
+    """Get all APPROVED/STAGED/VERIFIED patches awaiting final activation."""
+    try:
+        engine = get_repair_engine()
+        patches = await engine.patch_layer.get_all_approved()
+        if user.tenant_id and not user.is_service:
+            patches = [
+                p for p in patches
+                if p.provenance.get("tenant_id") == user.tenant_id
+            ]
+        return {
+            "total": len(patches),
+            "patches": [
+                {
+                    "patch_id": p.patch_id,
+                    "entity_id": p.entity_id,
+                    "entity_name": p.entity_name or (p.provenance.get("entity_name") if isinstance(p.provenance, dict) else None),
+                    "attribute": p.attribute,
+                    "canonical_value": p.canonical_value if p.canonical_value is not None else p.original_value,
+                    "corrected_value": p.corrected_value,
+                    "confidence": p.confidence,
+                    "status": p.status.value if hasattr(p.status, "value") else str(p.status),
+                    "provenance": p.provenance,
+                    "created_at": p.created_at,
+                    "approved_at": p.approved_at,
+                    "approved_by": p.approved_by,
+                }
+                for p in patches
+            ]
+        }
+    except Exception as exc:
+        log_step_error(logger, "PATCH_APPROVED_LIST_ERROR", "Get approved patches error: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
 
 
@@ -375,11 +423,18 @@ async def get_patches_for_entities(
                 {
                     "patch_id": p.patch_id,
                     "entity_id": p.entity_id,
+                    "entity_name": p.entity_name or (p.provenance.get("entity_name") if isinstance(p.provenance, dict) else None),
                     "attribute": p.attribute,
                     "canonical_value": p.canonical_value if p.canonical_value is not None else p.original_value,
                     "corrected_value": p.corrected_value,
                     "confidence": p.confidence,
-                    "approved": p.approved
+                    "status": p.status.value if hasattr(p.status, "value") else str(p.status),
+                    "approved": p.approved,
+                    "verified_at": p.verified_at,
+                    "activated_at": p.activated_at,
+                    "publication_receipt": p.publication_receipt,
+                    "can_serve": p.can_serve(),
+                    "provenance": p.provenance,
                 }
                 for p in unique_patches
             ]
@@ -591,15 +646,19 @@ async def approve_patch(
                     detail="Cannot approve patches from different tenant"
                 )
         
-        # Add approver to provenance
-        if not hasattr(patch, 'provenance'):
+        # Add approver to provenance and persist before state transition
+        if not hasattr(patch, 'provenance') or patch.provenance is None:
             patch.provenance = {}
         patch.provenance["approver_id"] = approver_id
         patch.provenance["approver_username"] = approver.username
         patch.provenance["approved_at"] = datetime.now(timezone.utc).isoformat()
         patch.provenance["approver_roles"] = approver.roles
+        await engine.patch_layer.cache.set(
+            engine.patch_layer._key(patch_id),
+            patch.to_dict(),
+        )
         
-        success = await engine.approve_correction(patch_id)
+        success = await engine.approve_correction(patch_id, actor=approver.username)
         
         if not success:
             log_step_warning(
@@ -980,6 +1039,14 @@ async def promote_patch_to_graph(
                 status_code=403,
                 detail="Cannot promote unapproved patch. Approval required first."
             )
+
+        # REP-11: Four-eyes enforcement - promoter cannot be proposer
+        proposer_username = patch.provenance.get("proposer_username") if isinstance(patch.provenance, dict) else None
+        if proposer_username and proposer_username == promoter.username:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Four-eyes policy violation: Proposer ({proposer_username}) cannot promote their own patch"
+            )
         
         # Tenant isolation check
         if promoter.tenant_id and not promoter.is_service:
@@ -990,7 +1057,7 @@ async def promote_patch_to_graph(
                     detail="Cannot promote patches from different tenant"
                 )
         
-        success = await engine.promote_patch(patch_id)
+        success = await engine.promote_patch(patch_id, actor=promoter.username)
         if not success:
             log_step_warning(
                 logger,
@@ -1004,12 +1071,13 @@ async def promote_patch_to_graph(
         log_step_info(
             logger,
             "GOVERNANCE_PROMOTED",
-            "Patch %s canonically promoted to graph by user=%s",
+            "Patch %s canonically promoted and activated by user=%s",
             patch_id,
             promoter.username
         )
         return {
-            "status": "promoted",
+            "status": "active",
+            "promoted": True,
             "patch_id": patch_id,
             "promoter": promoter.username,
             "timestamp": datetime.now(timezone.utc).isoformat()

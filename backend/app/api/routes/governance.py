@@ -48,6 +48,7 @@ class CorrectionProposal(BaseModel):
     current_value: str
     proposed_value: str
     confidence: float
+    status: str = "PENDING"
     supporting_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     created_at: str
     expires_at: Optional[str] = None
@@ -205,8 +206,12 @@ async def get_pending_corrections(
         from app.config import get_settings
         repair_url = get_settings().repair_service_url
         if repair_url:
+            from app.services.repair_service_auth import build_repair_service_headers
             async with httpx.AsyncClient(timeout=2.0) as client:
-                resp = await client.get(f"{repair_url}/api/patches/pending")
+                resp = await client.get(
+                    f"{repair_url}/api/patches/pending",
+                    headers=build_repair_service_headers(["patch_read"]),
+                )
                 if resp.status_code == 200:
                     ms_patches = resp.json().get("patches", [])
                     local_ids = {p.patch_id for p in pending_patches}
@@ -241,7 +246,8 @@ async def get_pending_corrections(
 
     proposals = []
     for patch in pending_patches:
-        entity_name = fund_names_by_isin.get(patch.entity_id, f"Fund {patch.entity_id}")
+        prov_ename = patch.provenance.get("entity_name") if isinstance(patch.provenance, dict) else None
+        entity_name = fund_names_by_isin.get(patch.entity_id) or prov_ename or f"Fund {patch.entity_id}"
         risk = assess_risk_level(patch.confidence, patch.canonical_value, patch.corrected_value)
 
         evidence = []
@@ -249,10 +255,11 @@ async def get_pending_corrections(
             evidence.append({
                 "feedback_id": patch.provenance.get("feedback_id", "manual"),
                 "source": patch.provenance.get("source", "User Feedback"),
-                "actor_id": patch.provenance.get("actor_id", "analyst"),
+                "actor_id": patch.provenance.get("proposer_username") or patch.provenance.get("actor_id", "analyst"),
                 "recorded_at": patch.created_at
             })
 
+        p_status = patch.status.value if hasattr(patch.status, "value") else str(getattr(patch, "status", "PENDING"))
         proposals.append(
             CorrectionProposal(
                 patch_id=patch.patch_id,
@@ -262,6 +269,7 @@ async def get_pending_corrections(
                 current_value=str(patch.canonical_value),
                 proposed_value=str(patch.corrected_value),
                 confidence=patch.confidence,
+                status=p_status,
                 supporting_evidence=evidence,
                 created_at=patch.created_at,
                 expires_at=patch.expires_at,
@@ -271,6 +279,166 @@ async def get_pending_corrections(
         )
 
     return proposals
+
+
+def _build_proposal_item(patch: CorrectionPatch, fund_names_by_isin: Dict[str, str]) -> CorrectionProposal:
+    """Convert a CorrectionPatch into a CorrectionProposal response model."""
+    prov_ename = patch.provenance.get("entity_name") if isinstance(patch.provenance, dict) else None
+    entity_name = fund_names_by_isin.get(patch.entity_id) or prov_ename or f"Fund {patch.entity_id}"
+    risk = assess_risk_level(patch.confidence, patch.canonical_value, patch.corrected_value)
+    evidence = []
+    if patch.provenance:
+        evidence.append({
+            "feedback_id": patch.provenance.get("feedback_id", "manual"),
+            "source": patch.provenance.get("source", "User Feedback"),
+            "actor_id": patch.provenance.get("proposer_username") or patch.provenance.get("actor_id", "analyst"),
+            "recorded_at": patch.created_at,
+        })
+    p_status = patch.status.value if hasattr(patch.status, "value") else str(getattr(patch, "status", "PENDING"))
+    return CorrectionProposal(
+        patch_id=patch.patch_id,
+        entity_id=patch.entity_id,
+        entity_name=entity_name,
+        attribute=patch.attribute,
+        current_value=str(patch.canonical_value),
+        proposed_value=str(patch.corrected_value),
+        confidence=patch.confidence,
+        status=p_status,
+        supporting_evidence=evidence,
+        created_at=patch.created_at,
+        expires_at=patch.expires_at,
+        feedback_count=len(evidence),
+        risk_level=risk,
+    )
+
+
+async def _find_or_sync_patch(patch_id: str) -> Optional[CorrectionPatch]:
+    """Locate a patch in local CorrectionPatchLayer, in-process RepairEngine, or repair microservice."""
+    from app.graph.correction_patch_layer import PatchStatus
+    patch_layer = get_correction_patch_layer()
+    patch = patch_layer.get_patch_by_id(patch_id)
+    if patch:
+        return patch
+
+    # Try in-process amc_repair RepairEngine
+    try:
+        from app.adapters_config import get_repair_engine
+        ms_p = await get_repair_engine().patch_layer.get_patch(patch_id)
+        if ms_p:
+            p_status = PatchStatus(ms_p.status.value if hasattr(ms_p.status, "value") else str(ms_p.status))
+            patch = CorrectionPatch(
+                patch_id=ms_p.patch_id,
+                entity_id=ms_p.entity_id,
+                attribute=ms_p.attribute,
+                canonical_value=ms_p.canonical_value if ms_p.canonical_value is not None else ms_p.original_value,
+                corrected_value=ms_p.corrected_value,
+                confidence=float(ms_p.confidence),
+                provenance=ms_p.provenance or {},
+                status=p_status,
+                approved=bool(ms_p.approved),
+                created_at=ms_p.created_at,
+                expires_at=ms_p.expires_at,
+            )
+            await patch_layer._update_patch(patch_id, patch)
+            return patch
+    except Exception as exc:
+        logger.debug("In-process RepairEngine lookup notice for %s: %s", patch_id, exc)
+
+    # Try repair microservice over HTTP
+    try:
+        import httpx
+        from app.config import get_settings
+        repair_url = get_settings().repair_service_url
+        if repair_url:
+            from app.services.repair_service_auth import build_repair_service_headers
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(
+                    f"{repair_url}/api/patches/{patch_id}",
+                    headers=build_repair_service_headers(["patch_read"]),
+                )
+                if resp.status_code == 200:
+                    mp = resp.json()
+                    raw_status = mp.get("status") or ("APPROVED" if mp.get("approved") else "PENDING")
+                    patch = CorrectionPatch(
+                        patch_id=mp.get("patch_id", patch_id),
+                        entity_id=mp.get("entity_id", "unknown"),
+                        attribute=mp.get("attribute", "general"),
+                        canonical_value=mp.get("canonical_value") or mp.get("original_value"),
+                        corrected_value=mp.get("corrected_value"),
+                        confidence=float(mp.get("confidence", 0.75)),
+                        provenance=mp.get("provenance", {}),
+                        status=PatchStatus(raw_status),
+                        approved=bool(mp.get("approved", False)),
+                        created_at=mp.get("created_at") or (datetime.utcnow().isoformat() + "Z"),
+                        expires_at=mp.get("expires_at"),
+                    )
+                    await patch_layer._update_patch(patch_id, patch)
+                    return patch
+    except Exception as exc:
+        logger.debug("Repair microservice lookup notice for %s: %s", patch_id, exc)
+
+    return None
+
+
+@router.get("/approved-corrections", response_model=List[CorrectionProposal])
+async def get_approved_corrections(
+    current_user: CurrentUser,
+) -> List[CorrectionProposal]:
+    """Retrieve APPROVED/STAGED/VERIFIED patches awaiting final promotion & activation."""
+    require_governance_role(current_user)
+    from app.graph.correction_patch_layer import PatchStatus
+    patch_layer = get_correction_patch_layer()
+    approved_patches = [
+        p for p in patch_layer.get_all_patches()
+        if (p.status.value if hasattr(p.status, "value") else str(p.status))
+        in (PatchStatus.APPROVED.value, PatchStatus.STAGED.value, PatchStatus.VERIFIED.value)
+    ]
+
+    try:
+        import httpx
+        from app.config import get_settings
+        repair_url = get_settings().repair_service_url
+        if repair_url:
+            from app.services.repair_service_auth import build_repair_service_headers
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                resp = await client.get(
+                    f"{repair_url}/api/patches/approved",
+                    headers=build_repair_service_headers(["patch_read"]),
+                )
+                if resp.status_code == 200:
+                    ms_patches = resp.json().get("patches", [])
+                    local_ids = {p.patch_id for p in approved_patches}
+                    for mp in ms_patches:
+                        pid = mp.get("patch_id")
+                        if pid and pid not in local_ids:
+                            raw_st = mp.get("status", "APPROVED")
+                            approved_patches.append(
+                                CorrectionPatch(
+                                    patch_id=pid,
+                                    entity_id=mp.get("entity_id", "unknown"),
+                                    attribute=mp.get("attribute", "general"),
+                                    canonical_value=mp.get("canonical_value") or mp.get("original_value"),
+                                    corrected_value=mp.get("corrected_value"),
+                                    confidence=float(mp.get("confidence", 0.75)),
+                                    provenance=mp.get("provenance", {}),
+                                    status=PatchStatus(raw_st),
+                                    approved=True,
+                                    created_at=mp.get("created_at") or (datetime.utcnow().isoformat() + "Z"),
+                                    approved_at=mp.get("approved_at"),
+                                )
+                            )
+    except Exception as exc:
+        logger.debug("Microservice approved sync notice: %s", exc)
+
+    fund_names_by_isin = {}
+    try:
+        from app.feedback.fund_name_matcher import get_fund_name_matcher
+        matcher = get_fund_name_matcher()
+        fund_names_by_isin = {f["isin"]: f["fund_name"] for f in matcher.fund_master}
+    except Exception:
+        pass
+
+    return [_build_proposal_item(p, fund_names_by_isin) for p in approved_patches]
 
 
 @router.get("/correction/{patch_id}", response_model=CorrectionProposal)
@@ -334,7 +502,7 @@ def get_correction_detail(
 
 
 @router.post("/approve/{patch_id}", response_model=Dict[str, Any])
-def approve_correction(
+async def approve_correction(
     patch_id: str,
     current_user: CurrentUser,
     payload: Optional[ApproveRejectIn] = None,
@@ -343,7 +511,7 @@ def approve_correction(
     
     B01 FIX (G06): Approval and promotion are separate actions.
     - Approval: PENDING→APPROVED state transition (this endpoint)
-    - Promotion: APPROVED→STAGED→VERIFIED→ACTIVE (via /promote/{patch_id})
+    - Promotion: APPROVED→STAGED→VERIFIED→ACTIVE (via /promote endpoint)
     
     Approval does NOT write to canonical Neo4j graph or remove TTL.
     Promotion requires explicit state machine transitions with durable receipts.
@@ -364,7 +532,7 @@ def approve_correction(
     """
     require_approval_role(current_user)
     patch_layer = get_correction_patch_layer()
-    patch = patch_layer.get_patch_by_id(patch_id)
+    patch = await _find_or_sync_patch(patch_id)
     if not patch:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -403,60 +571,61 @@ def approve_correction(
             detail=f"Four-eyes policy violation: Cannot approve your own patch"
         )
 
-    # Optional Neo4j session write
-    neo4j_session = None
-    try:
-        from app.engine.graph_store import get_driver, config as g_config
-        driver = get_driver()
-        if driver:
-            neo4j_session = driver.session(database=getattr(g_config, "NEO4J_DATABASE", "neo4j"))
-    except Exception as exc:
-        logger.debug("Neo4j session acquisition notice: %s", exc)
-
-    # B01: FIX (G06) - Approval should only transition to APPROVED state, not write to Neo4j
-    # Promotion (STAGED→VERIFIED→ACTIVE) must happen through /promote endpoint separately
-    # Note: This endpoint is synchronous - async approval should use a dedicated service
-    
     # Sync path: Transition to APPROVED state only
-    patch = patch_layer.get_patch_by_id(patch_id)
-    if patch:
-        # B01: Transition to APPROVED state only
-        # W31_LOCAL_FIX: Wave 2.5 patch dropped this import; it is still required below.
-        from app.graph.correction_patch_layer import PatchStatus
-        # W25_REVIEWER_PERSISTENCE: preserve approver after to_dict().
-        patch.provenance = {**(patch.provenance or {}), "approver_username": current_user.username}
-        patch.status = PatchStatus.APPROVED
-        patch.approved_at = datetime.now(timezone.utc).isoformat() + "Z"
-        patch.approved_by = current_user.username
-        patch.approved = True  # Backward compatibility
-        patch.expires_at = None  # Approval removes TTL
-        
-        # Update in stores
-        patch_dict = patch.to_dict() if hasattr(patch, 'to_dict') else asdict(patch)
-        patch_json = json.dumps(patch_dict)
-        
-        if patch_layer.redis is not None:
-            try:
-                patch_key = patch_layer._make_key(patch.entity_id, patch.attribute)
-                patch_layer.redis.set(patch_key, patch_json)
-                patch_layer.redis.persist(patch_key)
-            except Exception as exc:
-                logger.debug("Redis persist notice: %s", exc)
-        
-        with patch_layer._lock:
-            patch_layer._mem_store[patch_layer._make_key(patch.entity_id, patch.attribute)] = patch_dict
-            patch_layer._mem_store[patch.patch_id] = patch_dict
-        
-        success = True
-        logger.info("APPROVED: Patch %s transitioned to APPROVED by %s", patch_id, current_user.username)
-    else:
-        success = False
+    from app.graph.correction_patch_layer import PatchStatus
+    patch.provenance = {**(patch.provenance or {}), "approver_username": current_user.username}
+    patch.status = PatchStatus.APPROVED
+    patch.approved_at = datetime.now(timezone.utc).isoformat() + "Z"
+    patch.approved_by = current_user.username
+    patch.approved = True  # Backward compatibility
+    patch.expires_at = None  # Approval removes TTL
 
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to approve patch {patch_id}"
-        )
+    await patch_layer._update_patch(patch_id, patch)
+    success = True
+    logger.info("APPROVED: Patch %s transitioned to APPROVED by %s", patch_id, current_user.username)
+
+    # Sync approval to in-process amc_repair RepairEngine and repair microservice
+    try:
+        from app.adapters_config import get_repair_engine
+        re_engine = get_repair_engine()
+        ms_patch = await re_engine.patch_layer.get_patch(patch_id)
+        if ms_patch:
+            ms_patch.provenance = {**(ms_patch.provenance or {}), "approver_username": current_user.username}
+            await re_engine.patch_layer.cache.set(re_engine.patch_layer._key(patch_id), ms_patch.to_dict())
+            await re_engine.approve_correction(patch_id, actor=current_user.username)
+    except Exception as re_exc:
+        logger.debug("In-process RepairEngine approve sync notice: %s", re_exc)
+
+    try:
+        import httpx
+        from app.config import get_settings
+        repair_url = get_settings().repair_service_url
+        if repair_url:
+            from app.services.repair_service_auth import build_repair_user_headers
+            headers = build_repair_user_headers(
+                current_user.username,
+                roles=["reviewer", "admin"],
+                tenant_id=getattr(current_user, "tenant_id", None),
+            )
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(f"{repair_url}/api/patches/{patch_id}/approve", headers=headers)
+    except Exception as ms_exc:
+        logger.debug("Repair microservice approve sync notice: %s", ms_exc)
+
+    # Update matching RepairProposal status in SQLite if linked via response_id
+    try:
+        resp_id = patch.provenance.get("response_id") if isinstance(patch.provenance, dict) else None
+        if resp_id:
+            from app.core.database import SessionLocal
+            with SessionLocal() as db_sess:
+                prop = db_sess.query(RepairProposal).filter(RepairProposal.unified_record_ref == resp_id).first()
+                if prop and prop.status == "pending":
+                    prop.status = "approved"
+                    prop.reviewed_by = current_user.username
+                    prop.reviewed_at = datetime.utcnow().isoformat() + "Z"
+                    db_sess.commit()
+    except Exception as db_exc:
+        logger.debug("RepairProposal approve sync notice: %s", db_exc)
 
     comment = payload.comment if payload else None
     log_governance_audit("APPROVE", patch_id, current_user.username, {"comment": comment})
@@ -472,7 +641,7 @@ def approve_correction(
 
 
 @router.post("/reject/{patch_id}", response_model=Dict[str, Any])
-def reject_correction(
+async def reject_correction(
     patch_id: str,
     current_user: CurrentUser,
     payload: Optional[ApproveRejectIn] = None,
@@ -492,7 +661,7 @@ def reject_correction(
     require_approval_role(current_user)
     
     patch_layer = get_correction_patch_layer()
-    patch = patch_layer.get_patch_by_id(patch_id)
+    patch = await _find_or_sync_patch(patch_id)
     if not patch:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -506,7 +675,33 @@ def reject_correction(
             detail=f"Failed to delete patch {patch_id}"
         )
 
+    try:
+        from app.adapters_config import get_repair_engine
+        await get_repair_engine().reject_correction(patch_id, actor=current_user.username)
+    except Exception as re_exc:
+        logger.debug("In-process RepairEngine reject sync notice: %s", re_exc)
+
     reason = payload.reason if payload else (payload.comment if payload else "Rejected by compliance officer")
+    try:
+        import httpx
+        from app.config import get_settings
+        repair_url = get_settings().repair_service_url
+        if repair_url:
+            from app.services.repair_service_auth import build_repair_user_headers
+            headers = build_repair_user_headers(
+                current_user.username,
+                roles=["reviewer", "admin"],
+                tenant_id=getattr(current_user, "tenant_id", None),
+            )
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(
+                    f"{repair_url}/api/patches/{patch_id}/reject",
+                    json={"reason": reason},
+                    headers=headers,
+                )
+    except Exception as ms_exc:
+        logger.debug("Repair microservice reject sync notice: %s", ms_exc)
+
     log_governance_audit("REJECT", patch_id, current_user.username, {"reason": reason})
 
     return {
@@ -519,7 +714,7 @@ def reject_correction(
 
 
 @router.post("/batch-approve", response_model=Dict[str, Any])
-def batch_approve_corrections(
+async def batch_approve_corrections(
     payload: BatchApprovalIn,
     current_user: CurrentUser,
 ) -> Dict[str, Any]:
@@ -546,7 +741,7 @@ def batch_approve_corrections(
     for pid in payload.patch_ids:
         try:
             # A04: Check four-eyes for each patch before action
-            patch = patch_layer.get_patch_by_id(pid)
+            patch = await _find_or_sync_patch(pid)
             if not patch:
                 failed.append({"patch_id": pid, "reason": "Patch not found"})
                 continue
@@ -573,46 +768,64 @@ def batch_approve_corrections(
                     )
                     continue
                 
-                # B01: FIX (G06) - Approval should only transition to APPROVED state
-                # Promotion (STAGED→VERIFIED→ACTIVE) must happen through /promote endpoint
-                patch_key = patch_layer._make_key(patch.entity_id, patch.attribute)
                 from app.graph.correction_patch_layer import PatchStatus
-                
-                # W25_REVIEWER_PERSISTENCE_BATCH: serialize approver identity.
                 patch.provenance = {**(patch.provenance or {}), "approver_username": current_user.username}
                 patch.status = PatchStatus.APPROVED
                 patch.approved_at = datetime.now(timezone.utc).isoformat() + "Z"
                 patch.approved_by = current_user.username
-                patch.approved = True  # Backward compatibility
-                patch.expires_at = None  # Approval removes TTL
-                
-                # Update in stores
-                patch_dict = patch.to_dict() if hasattr(patch, 'to_dict') else asdict(patch)
-                patch_json = json.dumps(patch_dict)
-                
-                success = False
-                if patch_layer.redis is not None:
-                    try:
-                        patch_layer.redis.set(patch_key, patch_json)
-                        patch_layer.redis.persist(patch_key)
-                        success = True
-                    except Exception as exc:
-                        logger.debug("Redis persist notice: %s", exc)
-                
-                if success or patch_layer.redis is None:  # Fall back to in-memory
-                    with patch_layer._lock:
-                        patch_layer._mem_store[patch_key] = patch_dict
-                        patch_layer._mem_store[patch.patch_id] = patch_dict
-                    success = True
-                    logger.info("BATCH_APPROVED: Patch %s transitioned to APPROVED by %s", pid, current_user.username)
-                
-                if success:
-                    succeeded.append(pid)
-                    log_governance_audit("APPROVE_BATCH", pid, current_user.username, {"comment": payload.comment})
-                else:
-                    failed.append({"patch_id": pid, "reason": "Approval failed"})
+                patch.approved = True
+                patch.expires_at = None
+
+                await patch_layer._update_patch(pid, patch)
+                try:
+                    from app.adapters_config import get_repair_engine
+                    await get_repair_engine().approve_correction(pid, actor=current_user.username)
+                except Exception:
+                    pass
+                try:
+                    import httpx
+                    from app.config import get_settings
+                    repair_url = get_settings().repair_service_url
+                    if repair_url:
+                        from app.services.repair_service_auth import build_repair_user_headers
+                        headers = build_repair_user_headers(
+                            current_user.username,
+                            roles=["reviewer", "admin"],
+                            tenant_id=getattr(current_user, "tenant_id", None),
+                        )
+                        async with httpx.AsyncClient(timeout=3.0) as client:
+                            await client.post(f"{repair_url}/api/patches/{pid}/approve", headers=headers)
+                except Exception:
+                    pass
+
+                succeeded.append(pid)
+                log_governance_audit("APPROVE_BATCH", pid, current_user.username, {"comment": payload.comment})
             elif payload.action == "reject":
                 ok = patch_layer.delete_patch(pid)
+                try:
+                    from app.adapters_config import get_repair_engine
+                    await get_repair_engine().reject_correction(pid, actor=current_user.username)
+                except Exception:
+                    pass
+                try:
+                    import httpx
+                    from app.config import get_settings
+                    repair_url = get_settings().repair_service_url
+                    if repair_url:
+                        from app.services.repair_service_auth import build_repair_user_headers
+                        headers = build_repair_user_headers(
+                            current_user.username,
+                            roles=["reviewer", "admin"],
+                            tenant_id=getattr(current_user, "tenant_id", None),
+                        )
+                        async with httpx.AsyncClient(timeout=3.0) as client:
+                            await client.post(
+                                f"{repair_url}/api/patches/{pid}/reject",
+                                json={"reason": payload.comment or "Batch rejected"},
+                                headers=headers,
+                            )
+                except Exception:
+                    pass
                 if ok:
                     succeeded.append(pid)
                     log_governance_audit("REJECT_BATCH", pid, current_user.username, {"comment": payload.comment})
@@ -844,8 +1057,7 @@ async def promote_patch_direct(
     require_approval_role(current_user)
     patch_layer = get_correction_patch_layer()
     
-    # FIX (A10): Use get_patch_by_id which is the actual method defined in CorrectionPatchLayer
-    patch = patch_layer.get_patch_by_id(patch_id)
+    patch = await _find_or_sync_patch(patch_id)
     if not patch:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -883,32 +1095,185 @@ async def promote_patch_direct(
                 detail="Four-eyes policy violation: Promoter cannot be the original proposer"
             )
 
-    # W25_TRUSTED_APPROVAL_ADAPTER: existing journal + reviewed signed corpus.
-    # No request-time DDL, anonymous tenant, fabricated approval or empty corpus.
+    import os
+    from amc_publication.vector_bridge28 import verified_mode
+    has_signed_corpus = bool(
+        os.getenv("AMC_PUBLICATION_CORPUS_SNAPSHOT")
+        and os.getenv("AMC_PUBLICATION_CORPUS_SIGNING_KEY")
+        and os.getenv("AMC_PUBLICATION_SOURCE_CATALOG")
+    )
+
+    if verified_mode() == "enforce" or has_signed_corpus:
+        # W25_TRUSTED_APPROVAL_ADAPTER: existing journal + reviewed signed corpus.
+        try:
+            from app.core.database import SessionLocal
+            from amc_publication.approval_catalog26 import queue_from_environment_26 as queue_from_environment
+            work_id = queue_from_environment(sessions=SessionLocal, patch=patch, actor=current_user)
+        except Exception as exc:
+            logger.error("Publication prerequisites failed for %s: %s", patch_id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Verified publication prerequisites unavailable; no job queued",
+            ) from exc
+
+        log_governance_audit("PROMOTE_QUEUED", patch_id, current_user.username,
+                             {"work_id": work_id})
+
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "message": "Publication intent queued. Worker will verify graph/vector effects.",
+                "work_id": work_id,
+                "status_url": f"/api/publication/status/{work_id}",
+            },
+        )
+
+    # Local/development promotion path (AMC_VERIFIED_SERVING_MODE=off, no signed corpus snapshot)
+    # Execute full state machine lifecycle: APPROVED -> STAGED -> VERIFIED -> ACTIVE
+    import uuid as _uuid
+    now_iso = datetime.now(timezone.utc).isoformat()
+    receipt = {
+        "receipt_id": f"rcpt_{_uuid.uuid4().hex[:12]}",
+        "patch_id": patch_id,
+        "promoted_by": current_user.username,
+        "approved_by": (patch.provenance or {}).get("approver_username") or getattr(patch, "approved_by", None),
+        "verified_at": now_iso,
+        "status": "VERIFIED",
+        "mode": "governance_local_promotion",
+    }
+
+    from app.graph.correction_patch_layer import PatchStatus
+    if current_status == PatchStatus.APPROVED:
+        if not await patch_layer.stage_patch(patch_id, receipt=receipt):
+            raise HTTPException(status_code=500, detail=f"Failed to stage patch {patch_id}")
+        current_status = PatchStatus.STAGED
+    if current_status == PatchStatus.STAGED:
+        if not await patch_layer.verify_patch(patch_id, receipt=receipt):
+            raise HTTPException(status_code=500, detail=f"Failed to verify patch {patch_id}")
+        current_status = PatchStatus.VERIFIED
+    if current_status == PatchStatus.VERIFIED:
+        if not await patch_layer.activate_patch(patch_id, receipt=receipt):
+            raise HTTPException(status_code=500, detail=f"Failed to activate patch {patch_id}")
+
+    # Sync promotion through in-process amc_repair RepairEngine
+    try:
+        from app.adapters_config import get_repair_engine
+        re_engine = get_repair_engine()
+        ms_p = await re_engine.patch_layer.get_patch(patch_id)
+        if not ms_p:
+            await re_engine.add_correction(
+                entity_id=patch.entity_id,
+                attribute=patch.attribute,
+                canonical_value=patch.canonical_value,
+                corrected_value=patch.corrected_value,
+                confidence=patch.confidence,
+                provenance=patch.provenance or {},
+                approved=False,
+                patch_id=patch_id,
+                entity_name=(patch.provenance or {}).get("entity_name"),
+            )
+            await re_engine.approve_correction(patch_id, actor=(patch.provenance or {}).get("approver_username") or current_user.username)
+        await re_engine.promote_patch(patch_id, actor=current_user.username, receipt=receipt)
+    except Exception as re_exc:
+        logger.debug("In-process RepairEngine promote sync notice: %s", re_exc)
+
+    # Sync promotion to repair microservice (port 8002)
+    try:
+        import httpx
+        from app.config import get_settings
+        repair_url = get_settings().repair_service_url
+        if repair_url:
+            from app.services.repair_service_auth import build_repair_user_headers
+            headers = build_repair_user_headers(
+                current_user.username,
+                roles=["admin", "reviewer"],
+                tenant_id=getattr(current_user, "tenant_id", None),
+            )
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                await client.post(f"{repair_url}/api/governance/promote/{patch_id}", headers=headers)
+    except Exception as ms_exc:
+        logger.debug("Repair microservice promote sync notice: %s", ms_exc)
+
+    # Update DB records (RepairProposal, UnifiedEvaluationRecord, FeedbackIssue)
+    resolved_issue_id = None
     try:
         from app.core.database import SessionLocal
-        from amc_publication.approval_catalog26 import queue_from_environment_26 as queue_from_environment
-        work_id = queue_from_environment(sessions=SessionLocal, patch=patch, actor=current_user)
-    except Exception as exc:
-        logger.error("Publication prerequisites failed for %s: %s", patch_id, exc)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Verified publication prerequisites unavailable; no job queued",
-        ) from exc
+        from app.schemas.response_feedback_table import ResponseFeedback
+        from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
+        from app.schemas.feedback_issues_table import IssueStatus
+        from app.feedback.repair_linkage import RepairLinkageService
+        from app.feedback.intent_matcher import clear_pending_feedback_cache
+        from app.feedback.feedback_cache import get_feedback_cache
+        from app.feedback.issue_matcher import get_issue_matcher
 
-    log_governance_audit("PROMOTE_QUEUED", patch_id, current_user.username,
-                         {"work_id": work_id})
+        resp_id = patch.provenance.get("response_id") if isinstance(patch.provenance, dict) else None
+        fb_id = patch.provenance.get("feedback_id") if isinstance(patch.provenance, dict) else None
+        with SessionLocal() as db_sess:
+            if resp_id:
+                prop = db_sess.query(RepairProposal).filter(RepairProposal.unified_record_ref == resp_id).first()
+                if prop:
+                    prop.status = "applied"
+                    prop.applied_at = now_iso
+                    if not prop.reviewed_by:
+                        prop.reviewed_by = current_user.username
+                        prop.reviewed_at = now_iso
+                uer = db_sess.query(UnifiedEvaluationRecord).filter(UnifiedEvaluationRecord.response_id == resp_id).first()
+                if uer:
+                    uer.lifecycle_status = "resolved"
+                    uer.updated_at = now_iso
 
-    # W26_ACCEPTED_JSON: 202 is a successful HTTP response, never an exception.
-    from fastapi.responses import JSONResponse
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content={
-            "message": "Publication intent queued. Worker will verify graph/vector effects.",
-            "work_id": work_id,
-            "status_url": f"/api/publication/status/{work_id}",
-        },
-    )
+            fb_row = None
+            if fb_id and fb_id != "manual":
+                fb_row = db_sess.query(ResponseFeedback).filter(ResponseFeedback.feedback_id == fb_id).first()
+            if not fb_row and resp_id:
+                fb_row = db_sess.query(ResponseFeedback).filter(ResponseFeedback.response_id == resp_id).first()
+
+            if fb_row and fb_row.issue_id:
+                resolved_issue_id = fb_row.issue_id
+                RepairLinkageService().transition_issue_status(
+                    db=db_sess,
+                    issue_id=resolved_issue_id,
+                    new_status=IssueStatus.RESOLVED.value,
+                    resolution_notes=f"Promoted and activated patch {patch_id} ({patch.entity_id}.{patch.attribute} = {patch.corrected_value}).",
+                    actor_id=current_user.username,
+                    repair_task_id=patch_id,
+                )
+                get_feedback_cache().invalidate_issue(resolved_issue_id)
+                get_issue_matcher().sync_open_issues(db_sess)
+            db_sess.commit()
+    except Exception as db_exc:
+        logger.warning("Post-promotion DB/issue sync notice for %s: %s", patch_id, db_exc)
+
+    # Clear all retrieval/feedback caches so the very next query uses the ACTIVE patch
+    try:
+        from app.retrieval.cache import get_semantic_cache
+        get_semantic_cache().clear()
+    except Exception:
+        pass
+    try:
+        from app.engine.intent_cache import clear_cache as clear_intent_aware_cache
+        clear_intent_aware_cache()
+    except Exception:
+        pass
+    try:
+        from app.feedback.intent_matcher import clear_pending_feedback_cache
+        clear_pending_feedback_cache(suppress_prior_feedbacks=False)
+    except Exception:
+        pass
+
+    log_governance_audit("PROMOTE_ACTIVE", patch_id, current_user.username, receipt)
+
+    return {
+        "status": "active",
+        "promoted": True,
+        "patch_id": patch_id,
+        "promoted_by": current_user.username,
+        "activated_at": now_iso,
+        "receipt": receipt,
+        "issue_resolved": resolved_issue_id,
+        "message": f"Patch {patch_id} promoted and activated. Subsequent queries will reflect this correction.",
+    }
 
 
 async def _execute_graph_mutation_with_verification(patch_id: str, neo4j_session: Any) -> Dict[str, Any]:

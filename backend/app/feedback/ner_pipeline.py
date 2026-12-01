@@ -182,14 +182,32 @@ class FeedbackNERPipeline:
         if not text:
             return entities
 
+        # Strategy 0: Explicit AMC + Scheme ending pattern (handles digits like "Top 100 Fund", "Nifty 50")
+        for kw in self.AMC_KEYWORDS:
+            pattern = re.compile(
+                r"\b(" + re.escape(kw) + r"\b[\w\s\-&]+?\s+(?:fund|scheme|etf|plan))\b",
+                re.I,
+            )
+            match = pattern.search(text.strip())
+            if match:
+                candidate = match.group(1).strip()
+                if len(candidate) >= 4 and candidate.lower() not in self._NON_ENTITY_TERMS and candidate not in entities:
+                    entities.append(candidate)
+
         # Strategy 1: spaCy NER (if available)
         nlp = get_nlp()
         if nlp:
             try:
                 doc = nlp(text)
                 for ent in doc.ents:
-                    if ent.label_ in ("ORG", "PRODUCT") and any(w in ent.text.lower() for w in ["fund", "growth", "bluechip", "asset", "equity"]):
-                        entities.append(ent.text)
+                    cand = ent.text.strip()
+                    if (
+                        ent.label_ in ("ORG", "PRODUCT")
+                        and any(w in cand.lower() for w in ["fund", "growth", "bluechip", "asset", "equity"])
+                        and cand.lower() not in self._NON_ENTITY_TERMS
+                        and cand not in entities
+                    ):
+                        entities.append(cand)
             except Exception as exc:
                 logger.debug("spaCy NER exception: %s", exc)
 
@@ -203,21 +221,22 @@ class FeedbackNERPipeline:
             match = pattern.search(text_clean)
             if match:
                 candidate = match.group(1).strip()
-                if len(candidate) >= 4 and candidate not in entities:
+                if len(candidate) >= 4 and candidate.lower() not in self._NON_ENTITY_TERMS and candidate not in entities:
                     entities.append(candidate)
 
         # Strategy 3: Generic capitalized scheme pattern
-        cap_pattern = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,5}(?:\s+Fund)?)\b")
+        cap_pattern = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z0-9][A-Za-z0-9]+){1,5}(?:\s+Fund)?)\b")
         for m in cap_pattern.finditer(text):
             cand = m.group(1).strip()
-            if cand not in entities:
+            if cand.lower() not in self._NON_ENTITY_TERMS and cand not in entities:
                 entities.append(cand)
 
-        # Deduplicate and trim generic endings
+        # Deduplicate and trim generic endings / attribute phrases
         cleaned: List[str] = []
         for e in entities:
             e_clean = re.sub(r"\s+(?:is|has|was|should|wrong|ter|nav)$", "", e, flags=re.I).strip()
-            if e_clean and e_clean not in cleaned:
+            e_norm = re.sub(r"^the\s+", "", e_clean, flags=re.I).lower()
+            if e_clean and e_norm not in self._NON_ENTITY_TERMS and e_clean not in cleaned:
                 cleaned.append(e_clean)
 
         return cleaned
@@ -238,8 +257,23 @@ class FeedbackNERPipeline:
                     return attr_key
         return None
 
+    _NON_VALUE_NUMBER_REGEX = re.compile(
+        r"\b(?:Top|Nifty|Sensex|BSE|NSE|S&P|MSCI|FTSE|Russell|Tier|Series|Phase)\s+\d+\b"
+        r"|\bF(?:0[1-9]|1[0-2])\b",
+        re.IGNORECASE,
+    )
+
+    _NON_ENTITY_TERMS = {
+        "ter", "expense ratio", "total expense ratio", "total expense", "cost ratio",
+        "nav", "net asset value", "unit price",
+        "aum", "assets under management", "average aum", "corpus", "fund size",
+        "exit load", "redemption charge", "exit fee",
+        "minimum investment", "min investment", "minimum amount",
+        "sharpe ratio", "alpha", "beta", "risk grade", "risk category", "benchmark",
+    }
+
     def _extract_numbers(self, text: str) -> List[float]:
-        """Extract numbers.
+        """Extract numbers after masking fund/index names and failure codes.
 
         Args:
             text (str): Input text content.
@@ -247,8 +281,12 @@ class FeedbackNERPipeline:
         Returns:
             List[float]: List of resulting items or records.
         """
+        cleaned = self._NON_VALUE_NUMBER_REGEX.sub(
+            lambda m: re.sub(r"\d+", " ", m.group(0)),
+            text or "",
+        )
         pattern = r"(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?"
-        matches = re.findall(pattern, text or "")
+        matches = re.findall(pattern, cleaned)
         return [float(m) for m in matches if m]
 
     def _assign_number_roles(
@@ -272,6 +310,22 @@ class FeedbackNERPipeline:
 
         # Two numbers in feedback: e.g. "TER is 0.82% not 0.79%"
         if len(numbers) >= 2:
+            cleaned = self._NON_VALUE_NUMBER_REGEX.sub(
+                lambda m: re.sub(r"\d+", " ", m.group(0)),
+                text or "",
+            )
+            asserted_m = re.search(
+                r"(?:should\s+be|actually(?:\s+is)?|is\s+actually|corrected\s+to|is)\s+(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?",
+                cleaned,
+                re.IGNORECASE,
+            )
+            rejected_m = re.search(
+                r"(?:not|instead\s+of|rather\s+than|was)\s+(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?",
+                cleaned,
+                re.IGNORECASE,
+            )
+            if asserted_m and rejected_m:
+                return str(float(asserted_m.group(1))), str(float(rejected_m.group(1)))
             return str(numbers[0]), str(numbers[1])
 
         # One number in feedback: asserted value

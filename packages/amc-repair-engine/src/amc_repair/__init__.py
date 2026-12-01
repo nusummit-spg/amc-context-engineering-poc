@@ -85,6 +85,8 @@ class RepairEngine:
         confidence: float = 1.0,
         provenance: Optional[Dict[str, Any]] = None,
         approved: bool = False,
+        patch_id: Optional[str] = None,
+        entity_name: Optional[str] = None,
     ) -> str:
         """Create a correction patch and return patch_id.
 
@@ -96,6 +98,8 @@ class RepairEngine:
             confidence (float): The confidence.
             provenance (Optional[Dict[str, Any]]): The provenance.
             approved (bool): The approved.
+            patch_id (Optional[str]): Optional explicit patch identifier.
+            entity_name (Optional[str]): Optional human-readable entity name.
 
         Returns:
             str: Resulting str instance.
@@ -109,6 +113,8 @@ class RepairEngine:
             source=provenance.get("source", "feedback") if provenance else "feedback",
             auto_approve=approved,
             provenance=provenance,
+            patch_id=patch_id,
+            entity_name=entity_name,
         )
         return patch.patch_id
 
@@ -120,52 +126,99 @@ class RepairEngine:
         """
         return await self.patch_layer.get_all_pending()
 
-    async def approve_correction(self, patch_id: str) -> bool:
+    async def approve_correction(self, patch_id: str, actor: Optional[str] = None) -> bool:
         """Approve a correction patch.
 
         Args:
             patch_id (str): Unique identifier of the patch.
+            actor (Optional[str]): Actor approving the patch.
 
         Returns:
             bool: True if condition is met or operation succeeded, False otherwise.
         """
-        return await self.patch_layer.approve_patch(patch_id)
+        return await self.patch_layer.approve_patch(patch_id, actor=actor)
 
-    async def reject_correction(self, patch_id: str) -> bool:
+    async def reject_correction(self, patch_id: str, actor: Optional[str] = None) -> bool:
         """Reject and remove a correction patch.
 
         Args:
             patch_id (str): Unique identifier of the patch.
+            actor (Optional[str]): Actor rejecting the patch.
 
         Returns:
             bool: True if condition is met or operation succeeded, False otherwise.
         """
-        return await self.patch_layer.reject_patch(patch_id)
+        return await self.patch_layer.reject_patch(patch_id, actor=actor)
 
-    async def promote_patch(self, patch_id: str) -> bool:
-        """Promote a single patch directly to canonical graph and remove its shadow patch.
+    async def promote_patch(
+        self,
+        patch_id: str,
+        actor: Optional[str] = None,
+        receipt: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Promote an approved patch through STAGED -> VERIFIED -> ACTIVE and apply to graph.
 
         Args:
             patch_id (str): Unique identifier of the patch.
+            actor (Optional[str]): Actor promoting the patch.
+            receipt (Optional[Dict[str, Any]]): Optional publication receipt.
 
         Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
+            bool: True if patch reached ACTIVE serving state, False otherwise.
         """
+        from datetime import datetime, timezone
+        from .schemas import PatchStatus
+
         patch = await self.patch_layer.get_patch(patch_id)
         if not patch:
             return False
-        await self.patch_layer.approve_patch(patch_id)
-        success = await self.graph.apply_entity_patch(
-            entity_id=patch.entity_id,
-            attribute=patch.attribute,
-            value=patch.corrected_value,
-        )
-        if success:
+
+        if patch.status == PatchStatus.PENDING:
+            return False
+        if patch.status == PatchStatus.ACTIVE and patch.can_serve():
+            return True
+
+        if patch.status == PatchStatus.APPROVED:
+            staged = await self.patch_layer.stage_patch(patch_id, actor=actor)
+            if not staged:
+                return False
+            patch = await self.patch_layer.get_patch(patch_id)
+
+        graph_applied = False
+        try:
+            graph_applied = await self.graph.apply_entity_patch(
+                entity_id=patch.entity_id,
+                attribute=patch.attribute,
+                value=patch.corrected_value,
+            )
+        except Exception:
+            graph_applied = False
+
+        effective_receipt = receipt or {
+            "receipt_id": f"rcpt_{patch_id}",
+            "status": "VERIFIED",
+            "promoted_by": actor or "system",
+            "graph_applied": bool(graph_applied),
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        if patch.status == PatchStatus.STAGED:
+            verified = await self.patch_layer.verify_patch(patch_id, receipt=effective_receipt, actor=actor)
+            if not verified:
+                return False
+            patch = await self.patch_layer.get_patch(patch_id)
+
+        if patch.status == PatchStatus.VERIFIED:
+            activated = await self.patch_layer.activate_patch(patch_id, receipt=effective_receipt, actor=actor)
+            if not activated:
+                return False
+
+        if graph_applied:
             try:
                 await self.graph.delete_shadow_patch(patch_id)
             except Exception:
                 pass
-        return success
+        return True
 
     async def run_governance_batch(
         self,
