@@ -11,15 +11,15 @@ UI has been exercised in a real browser against a real enforce-mode backend.
 
 | Method | Path | Call sites |
 |---|---|---|
-| GET | `/api/auth/me` | mf-context-engine/src/services/api.js:137 |
-| GET | `/api/ready` | mf-context-engine/src/services/api.js:753 |
-| GET | `/api/suggestions/v40` | mf-context-engine/src/services/api.js:764 |
-| POST | `/api/auth/login` | mf-context-engine/src/services/api.js:117 |
-| POST | `/api/auth/logout` | mf-context-engine/src/services/api.js:126 |
-| POST | `/api/chat` | mf-context-engine/src/services/api.js:435 |
-| POST | `/api/chat/stream` | mf-context-engine/src/services/api.js:1048 |
-| POST | `/api/query` | mf-context-engine/src/services/api.js:414 |
-| POST | `/api/query/stream` | mf-context-engine/src/services/api.js:950 |
+| GET | `/api/auth/me` | mf-context-engine/src/services/api.js:138 |
+| GET | `/api/ready` | mf-context-engine/src/services/api.js:756 |
+| GET | `/api/suggestions/v40` | mf-context-engine/src/services/api.js:767 |
+| POST | `/api/auth/login` | mf-context-engine/src/services/api.js:118 |
+| POST | `/api/auth/logout` | mf-context-engine/src/services/api.js:127 |
+| POST | `/api/chat` | mf-context-engine/src/services/api.js:438 |
+| POST | `/api/chat/stream` | mf-context-engine/src/services/api.js:1051 |
+| POST | `/api/query` | mf-context-engine/src/services/api.js:417 |
+| POST | `/api/query/stream` | mf-context-engine/src/services/api.js:953 |
 
 ## Denied by the pilot perimeter (503)
 
@@ -28,54 +28,56 @@ handle the denial quietly; a polling loop against a denied route is a defect.
 
 | Method | Path | Call sites |
 |---|---|---|
-| DELETE | `/api/admin/users/x` | mf-context-engine/src/services/api.js:566 |
-| DELETE | `/api/sessions/x` | mf-context-engine/src/services/api.js:725 |
-| GET | `/api/admin/audit` | mf-context-engine/src/services/api.js:576 |
-| GET | `/api/admin/ingestion/compliance-report` | mf-context-engine/src/services/api.js:625 |
-| GET | `/api/admin/ingestion/proposed-edges` | mf-context-engine/src/services/api.js:608 |
-| GET | `/api/admin/ingestion/tasks` | mf-context-engine/src/services/api.js:600 |
-| GET | `/api/admin/intent-cache/stats` | mf-context-engine/src/services/api.js:526 |
-| GET | `/api/admin/rbac` | mf-context-engine/src/services/api.js:572 |
-| GET | `/api/admin/users` | mf-context-engine/src/services/api.js:541 |
-| GET | `/api/audit-schema/fund-schemes` | mf-context-engine/src/services/api.js:676 |
-| GET | `/api/compliance/scorecard` | mf-context-engine/src/services/api.js:680 |
-| GET | `/api/compliance/violations` | mf-context-engine/src/services/api.js:690 |
-| GET | `/api/feedback` | mf-context-engine/src/services/api.js:782 |
-| GET | `/api/feedback/issues` | mf-context-engine/src/services/api.js:1212 |
-| GET | `/api/feedback/issues/x` | mf-context-engine/src/services/api.js:1221 |
-| GET | `/api/feedback/mine` | mf-context-engine/src/services/api.js:1199 |
-| GET | `/api/feedback/pending-notice` | mf-context-engine/src/services/api.js:1163 |
-| GET | `/api/feedback/status` | mf-context-engine/src/services/api.js:1180 |
-| GET | `/api/feedback/telemetry` | mf-context-engine/src/services/api.js:1216 |
-| GET | `/api/governance/correction/x` | mf-context-engine/src/services/api.js:1099 |
-| GET | `/api/governance/pending-corrections` | mf-context-engine/src/services/api.js:1095 |
-| GET | `/api/graph` | mf-context-engine/src/services/api.js:706 |
-| GET | `/api/query/health/stream-test` | mf-context-engine/src/services/api.js:795 |
-| GET | `/api/sessions` | mf-context-engine/src/services/api.js:710 |
-| GET | `/api/sessions/x` | mf-context-engine/src/services/api.js:714 |
-| PATCH | `/api/admin/users/x` | mf-context-engine/src/services/api.js:559 |
-| POST | `/api/admin/ingestion/edges/x/confirm` | mf-context-engine/src/services/api.js:612 |
-| POST | `/api/admin/ingestion/edges/x/reject` | mf-context-engine/src/services/api.js:619 |
-| POST | `/api/admin/ingestion/run` | mf-context-engine/src/services/api.js:581 |
-| POST | `/api/admin/ingestion/staleness` | mf-context-engine/src/services/api.js:588 |
-| POST | `/api/admin/ingestion/upload` | mf-context-engine/src/services/api.js:592 |
-| POST | `/api/admin/intent-cache/clear` | mf-context-engine/src/services/api.js:522 |
-| POST | `/api/admin/intent-cache/invalidate-domain` | mf-context-engine/src/services/api.js:530 |
-| POST | `/api/admin/users` | mf-context-engine/src/services/api.js:552 |
-| POST | `/api/admin/users/sync` | mf-context-engine/src/services/api.js:548 |
-| POST | `/api/chat/title` | mf-context-engine/src/services/api.js:493 |
-| POST | `/api/compliance/audit` | mf-context-engine/src/services/api.js:694 |
-| POST | `/api/compliance/violations/x/resolve` | mf-context-engine/src/services/api.js:698 |
-| POST | `/api/feedback` | mf-context-engine/src/services/api.js:774 |
-| POST | `/api/feedback/follow-up-detection` | mf-context-engine/src/services/api.js:1143 |
-| POST | `/api/feedback/issues/x/repair` | mf-context-engine/src/services/api.js:1236 |
-| POST | `/api/feedback/issues/x/status` | mf-context-engine/src/services/api.js:1225 |
-| POST | `/api/feedback/v40` | mf-context-engine/src/services/api.js:737 |
-| POST | `/api/governance/approve/x` | mf-context-engine/src/services/api.js:1103 |
-| POST | `/api/governance/batch-approve` | mf-context-engine/src/services/api.js:1117 |
-| POST | `/api/governance/reject/x` | mf-context-engine/src/services/api.js:1110 |
-| POST | `/api/governance/run-batch` | mf-context-engine/src/services/api.js:1124 |
-| POST | `/api/sessions/x` | mf-context-engine/src/services/api.js:718 |
+| DELETE | `/api/admin/users/x` | mf-context-engine/src/services/api.js:569 |
+| DELETE | `/api/sessions/x` | mf-context-engine/src/services/api.js:728 |
+| GET | `/api/admin/audit` | mf-context-engine/src/services/api.js:579 |
+| GET | `/api/admin/ingestion/compliance-report` | mf-context-engine/src/services/api.js:628 |
+| GET | `/api/admin/ingestion/proposed-edges` | mf-context-engine/src/services/api.js:611 |
+| GET | `/api/admin/ingestion/tasks` | mf-context-engine/src/services/api.js:603 |
+| GET | `/api/admin/intent-cache/stats` | mf-context-engine/src/services/api.js:529 |
+| GET | `/api/admin/rbac` | mf-context-engine/src/services/api.js:575 |
+| GET | `/api/admin/users` | mf-context-engine/src/services/api.js:544 |
+| GET | `/api/audit-schema/fund-schemes` | mf-context-engine/src/services/api.js:679 |
+| GET | `/api/compliance/scorecard` | mf-context-engine/src/services/api.js:683 |
+| GET | `/api/compliance/violations` | mf-context-engine/src/services/api.js:693 |
+| GET | `/api/feedback` | mf-context-engine/src/services/api.js:785 |
+| GET | `/api/feedback/issues` | mf-context-engine/src/services/api.js:1226 |
+| GET | `/api/feedback/issues/x` | mf-context-engine/src/services/api.js:1235 |
+| GET | `/api/feedback/mine` | mf-context-engine/src/services/api.js:1213 |
+| GET | `/api/feedback/pending-notice` | mf-context-engine/src/services/api.js:1177 |
+| GET | `/api/feedback/status` | mf-context-engine/src/services/api.js:1194 |
+| GET | `/api/feedback/telemetry` | mf-context-engine/src/services/api.js:1230 |
+| GET | `/api/governance/approved-corrections` | mf-context-engine/src/services/api.js:1102 |
+| GET | `/api/governance/correction/x` | mf-context-engine/src/services/api.js:1106 |
+| GET | `/api/governance/pending-corrections` | mf-context-engine/src/services/api.js:1098 |
+| GET | `/api/graph` | mf-context-engine/src/services/api.js:709 |
+| GET | `/api/query/health/stream-test` | mf-context-engine/src/services/api.js:798 |
+| GET | `/api/sessions` | mf-context-engine/src/services/api.js:713 |
+| GET | `/api/sessions/x` | mf-context-engine/src/services/api.js:717 |
+| PATCH | `/api/admin/users/x` | mf-context-engine/src/services/api.js:562 |
+| POST | `/api/admin/ingestion/edges/x/confirm` | mf-context-engine/src/services/api.js:615 |
+| POST | `/api/admin/ingestion/edges/x/reject` | mf-context-engine/src/services/api.js:622 |
+| POST | `/api/admin/ingestion/run` | mf-context-engine/src/services/api.js:584 |
+| POST | `/api/admin/ingestion/staleness` | mf-context-engine/src/services/api.js:591 |
+| POST | `/api/admin/ingestion/upload` | mf-context-engine/src/services/api.js:595 |
+| POST | `/api/admin/intent-cache/clear` | mf-context-engine/src/services/api.js:525 |
+| POST | `/api/admin/intent-cache/invalidate-domain` | mf-context-engine/src/services/api.js:533 |
+| POST | `/api/admin/users` | mf-context-engine/src/services/api.js:555 |
+| POST | `/api/admin/users/sync` | mf-context-engine/src/services/api.js:551 |
+| POST | `/api/chat/title` | mf-context-engine/src/services/api.js:496 |
+| POST | `/api/compliance/audit` | mf-context-engine/src/services/api.js:697 |
+| POST | `/api/compliance/violations/x/resolve` | mf-context-engine/src/services/api.js:701 |
+| POST | `/api/feedback` | mf-context-engine/src/services/api.js:777 |
+| POST | `/api/feedback/follow-up-detection` | mf-context-engine/src/services/api.js:1157 |
+| POST | `/api/feedback/issues/x/repair` | mf-context-engine/src/services/api.js:1250 |
+| POST | `/api/feedback/issues/x/status` | mf-context-engine/src/services/api.js:1239 |
+| POST | `/api/feedback/v40` | mf-context-engine/src/services/api.js:740 |
+| POST | `/api/governance/approve/x` | mf-context-engine/src/services/api.js:1110 |
+| POST | `/api/governance/batch-approve` | mf-context-engine/src/services/api.js:1131 |
+| POST | `/api/governance/promote/x` | mf-context-engine/src/services/api.js:1117 |
+| POST | `/api/governance/reject/x` | mf-context-engine/src/services/api.js:1124 |
+| POST | `/api/governance/run-batch` | mf-context-engine/src/services/api.js:1138 |
+| POST | `/api/sessions/x` | mf-context-engine/src/services/api.js:721 |
 
 ## What the pilot build does about the denied calls
 
@@ -93,4 +95,4 @@ Citation components link to `/api/files/...`, which the pilot denies on purpose.
 `VITE_AMC_PILOT_MODE=true` they render non-clickable provenance instead (see
 `mf-context-engine/src/utils/pilotSources.js`). The flag is off by default, so the non-pilot app is unchanged.
 
-Distinct denied calls: 48; allowed: 9.
+Distinct denied calls: 50; allowed: 9.
