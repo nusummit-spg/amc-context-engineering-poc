@@ -189,12 +189,14 @@ class CorrectionPatchLayer:
         "alpha", "beta", "risk_grade", "fund_manager", "benchmark"
     ]
 
-    def __init__(self, redis_client: Any = None, ttl_days: int = DEFAULT_TTL_DAYS):
+    def __init__(self, redis_client: Any = None, ttl_days: int = DEFAULT_TTL_DAYS, session_factory: Any = None):
         """Initialize a new instance of CorrectionPatchLayer.
 
         Args:
             redis_client (Any): The redis client.
             ttl_days (int): Collection or list of ttl days.
+            session_factory (Any): SQLAlchemy session factory for the durable patch table
+                (defaults to app.core.database.SessionLocal).
         """
         self.redis = redis_client
         self.ttl_days = ttl_days
@@ -202,6 +204,81 @@ class CorrectionPatchLayer:
         self._lock = threading.Lock()
         # In-memory storage fallback when Redis is absent
         self._mem_store: Dict[str, Dict[str, Any]] = {}
+        self._session_factory = session_factory
+
+    # ── Durable store (correction_patches table) ───────────────────────────
+    # Memory and Redis are caches. The table is what survives a restart and what every worker reads, so a
+    # promoted patch keeps serving after a reload and a rollback in one worker stops it everywhere.
+
+    def _sessions(self):
+        if self._session_factory is None:
+            from app.core.database import SessionLocal
+            self._session_factory = SessionLocal
+        return self._session_factory
+
+    def _db_save(self, patch_dict: Dict[str, Any]) -> None:
+        try:
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            status = patch_dict.get("status")
+            status = status.value if hasattr(status, "value") else str(status or PatchStatus.PENDING.value)
+            with self._sessions()() as db:
+                row = db.get(CorrectionPatchRecord, patch_dict["patch_id"])
+                if row is None:
+                    row = CorrectionPatchRecord(patch_id=patch_dict["patch_id"])
+                    db.add(row)
+                row.entity_id = str(patch_dict.get("entity_id") or "")[:256]
+                row.attribute = str(patch_dict.get("attribute") or "")[:64]
+                row.status = status
+                row.payload_json = json.dumps(patch_dict, default=str)
+                row.updated_at = datetime.now(timezone.utc).isoformat()
+                db.commit()
+        except Exception as exc:
+            logger.warning("Durable patch write failed for %s (serving continues from memory/Redis): %s",
+                           patch_dict.get("patch_id"), exc)
+
+    def _db_delete(self, patch_id: Optional[str] = None) -> None:
+        try:
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            with self._sessions()() as db:
+                q = db.query(CorrectionPatchRecord)
+                if patch_id is not None:
+                    q = q.filter(CorrectionPatchRecord.patch_id == patch_id)
+                q.delete(synchronize_session=False)
+                db.commit()
+        except Exception as exc:
+            logger.warning("Durable patch delete failed for %s: %s", patch_id or "<all>", exc)
+
+    def _db_load_all(self) -> Optional[List[Dict[str, Any]]]:
+        """Every durable patch, or None when the table cannot be read (callers then use memory/Redis only)."""
+        try:
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            with self._sessions()() as db:
+                return [json.loads(r.payload_json) for r in db.query(CorrectionPatchRecord).all()]
+        except Exception as exc:
+            logger.debug("Durable patch read notice: %s", exc)
+            return None
+
+    def patch_generation(self) -> str:
+        """Changes whenever any patch is created, transitioned or deleted, in any worker."""
+        try:
+            from sqlalchemy import func
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            with self._sessions()() as db:
+                count, latest = db.query(func.count(CorrectionPatchRecord.patch_id),
+                                         func.max(CorrectionPatchRecord.updated_at)).one()
+            return f"{count}:{latest or ''}"
+        except Exception as exc:
+            logger.debug("Patch generation notice: %s", exc)
+            return "unavailable"
+
+    @staticmethod
+    def _from_dict(data: Dict[str, Any]) -> "CorrectionPatch":
+        data = dict(data)
+        try:
+            data["status"] = PatchStatus(data.get("status") or PatchStatus.PENDING.value)
+        except ValueError:
+            pass
+        return CorrectionPatch(**data)
     
     def _key(self, patch_id: str) -> str:
         """Key.
@@ -286,7 +363,11 @@ class CorrectionPatchLayer:
                 "status": "reused"
             }
 
-        # Step 1: Detect conflicts (GAP 1)
+        # Step 1: Detect conflicts (GAP 1). Defaults first: if the resolver is unavailable or raises early, the
+        # patch is still created as version 1 instead of failing with UnboundLocalError below.
+        version = 1
+        supersedes_patch_id = None
+        conflict_resolution_reason = None
         try:
             from amc_repair.conflict_resolver import get_conflict_resolver
             conflict_resolver = get_conflict_resolver()
@@ -399,6 +480,7 @@ class CorrectionPatchLayer:
 
         with self._lock:
             self._mem_store[patch_key] = patch_dict
+        self._db_save(patch_dict)
 
         # GAP 2: Track patch confidence
         metrics = get_patch_metrics()
@@ -450,6 +532,11 @@ class CorrectionPatchLayer:
                 else:
                     del self._mem_store[patch_key]
 
+        # 3. Durable store (after a restart memory is empty): the most recently created live patch
+        e_key, a_key = entity_id.strip(), attribute.strip()
+        candidates = [p for p in self.get_all_patches() if p.entity_id == e_key and p.attribute == a_key]
+        if candidates:
+            return max(candidates, key=lambda p: p.created_at or "")
         return None
 
     def get_patch_by_id(self, patch_id: str) -> Optional[CorrectionPatch]:
@@ -475,6 +562,18 @@ class CorrectionPatchLayer:
         patches: List[CorrectionPatch] = []
         seen_keys = set()
         seen_patch_ids = set()
+
+        # Durable rows win: they carry the latest status written by ANY worker (memory may be stale or empty).
+        for data in self._db_load_all() or []:
+            try:
+                p = self._from_dict(data)
+            except Exception as exc:
+                logger.debug("Skipping unreadable durable patch row: %s", exc)
+                continue
+            if p.patch_id in seen_patch_ids or self._is_expired(p):
+                continue
+            seen_patch_ids.add(p.patch_id)
+            patches.append(p)
 
         if self.redis is not None:
             try:
@@ -683,6 +782,7 @@ class CorrectionPatchLayer:
         with self._lock:
             self._mem_store[patch_key] = updated_dict
             self._mem_store[patch_id] = updated_dict
+        self._db_save(target_patch.to_dict())
 
         # GAP 2: Track promotion
         try:
@@ -725,15 +825,19 @@ class CorrectionPatchLayer:
                 logger.debug("Redis delete notice: %s", exc)
 
         with self._lock:
-            self._mem_store.pop(patch_key, None)
+            for k, v in list(self._mem_store.items()):
+                if k == patch_key or k == patch_id or (isinstance(v, dict) and v.get("patch_id") == patch_id):
+                    self._mem_store.pop(k, None)
+        self._db_delete(patch_id)
 
         logger.info("Deleted patch %s (%s)", patch_id, patch_key)
         return True
 
     def clear_all(self) -> None:
-        """Clears all patches from memory and Redis (useful for test isolation)."""
+        """Clears all patches from memory, Redis and the durable table (useful for test isolation)."""
         with self._lock:
             self._mem_store.clear()
+        self._db_delete()
         if self.redis is not None:
             try:
                 for k in self.redis.scan_iter("patch:*"):
@@ -977,6 +1081,7 @@ class CorrectionPatchLayer:
             self._mem_store[entity_attr_key] = patch_dict
             self._mem_store[patch_key] = patch_dict
             self._mem_store[patch_id] = patch_dict
+        self._db_save(patch_dict)
 
 
 _global_patch_layer: Optional[CorrectionPatchLayer] = None
@@ -1014,6 +1119,24 @@ def get_correction_patch_layer() -> CorrectionPatchLayer:
                 logger.info("Redis unavailable for CorrectionPatchLayer (%s), running with in-memory fallback", exc)
             _global_patch_layer = CorrectionPatchLayer(redis_client=redis_client)
         return _global_patch_layer
+
+
+def serving_cache_version(corpus_version: str) -> str:
+    """The version to stamp on (and check against) cached answers: corpus version + patch generation.
+
+    Promotion clears the answer caches only in the process that handled it. Stamping every cached answer with the
+    patch generation makes an answer cached before any patch change a miss in EVERY worker, so a worker that cached
+    the original wrong answer cannot serve it after the patch goes live (or keep serving a rolled-back fix).
+    Patches never serve in verified (enforce) mode, so that mode keeps the plain corpus version.
+    """
+    import os
+    if os.environ.get("AMC_VERIFIED_SERVING_MODE", "off") == "enforce":
+        return corpus_version
+    try:
+        return f"{corpus_version}|patches:{get_correction_patch_layer().patch_generation()}"
+    except Exception as exc:
+        logger.debug("serving_cache_version notice: %s", exc)
+        return corpus_version
 
 
 def is_serving_eligible(patch: CorrectionPatch, tenant: str) -> bool:

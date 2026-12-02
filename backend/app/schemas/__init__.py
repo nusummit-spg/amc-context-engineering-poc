@@ -13,6 +13,7 @@ from app.schemas.response_feedback_table import ResponseFeedback
 from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
 from app.schemas.violations_table import Violation
 from app.schemas.repair_proposals import RepairProposal
+from app.schemas.correction_patches_table import CorrectionPatchRecord
 from app.schemas.graph_mutations_table import GraphMutation
 from app.schemas.revoked_token import RevokedToken
 from app.schemas.reindex_jobs_table import ReindexJob

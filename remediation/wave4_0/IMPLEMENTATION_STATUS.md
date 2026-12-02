@@ -22,8 +22,9 @@ With every flag off, Wave 3.1 behaviour is unchanged (tested).
 | **E11** Pilot UI (partial) | Typed answer cards: **STRUCTURED** (verified table with units in headers, Indian grouping, half-even rounding, as-of badge "AAUM Q4 FY26" / "NAV 29-Jun-2026", filter chips, exclusions, disclosure, "How was this computed?" drawer); **ABSTAIN** (typed message, suggestion chips); **CLARIFY** (option chips that fill the question box). Feedback thumbs + reason picker (build flag `VITE_AMC_PILOT_FEEDBACK`, hidden on a server 404). Readiness pill. Starter prompts from the tenant's own verified dataset (`GET /api/suggestions/v40`, ADR40-05). Stopped / interrupted streams are marked incomplete or withdrawn. Table semantics, ARIA labels and keyboard focus for the new parts. Playwright suite on 3 engines | `mf-context-engine/src/components/answer40/`, `src/utils/answer40.js`, `ChatTab.jsx`, `AssistantMessage.jsx`, `api.js`, `pilotSources.js`, `app/api/routes/chat.py`, `pilot40.py`, `pilot_perimeter31.py`, `tests/pilot40.spec.mjs` |
 | E10 (partial) | Fixed `tabular/executor.py` AttributeError raised on every call (`PlanIntent.MAX`) | `app/tabular/executor.py` |
 
-Required migration head is now **`017_query_evidence_feedback_v40`** (`db_runtime31`, its message and the pinned
-tests moved together, per ADR31-09).
+Required migration head is now **`018_correction_patches_durable`** (`db_runtime31`, its message and the pinned
+tests moved together, per ADR31-09). 018 adds the durable `correction_patches` table for the legacy feedback/repair
+loop (an ACTIVE patch now survives restarts and is shared by every worker); it does not change Wave 4.0 serving.
 
 ### 1.1 Defects the E5 harness found on its first run (fixed, with regression tests)
 

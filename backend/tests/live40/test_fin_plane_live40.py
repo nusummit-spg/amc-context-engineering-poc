@@ -57,7 +57,7 @@ def _mini(tmp: Path, name: str, nav: str) -> Path:
 def test_migrations_016_017_match_models_and_evidence_is_append_only(live_pg):
     from amc_publication.evidence40 import EVIDENCE_TABLES
     with live_pg.engine.connect() as c:
-        assert c.execute(text("select version_num from alembic_version")).scalar() == "017_query_evidence_feedback_v40"
+        assert c.execute(text("select version_num from alembic_version")).scalar() == "018_correction_patches_durable"
         for table in ("query_evidence_v40", "pilot_feedback_v40"):
             for priv in ("UPDATE", "DELETE", "TRUNCATE"):
                 assert c.execute(text("select has_table_privilege('public', :t, :p)"),

@@ -20,6 +20,7 @@ from app.core.metrics import ComponentMetric, QueryMetrics, get_metrics_store
 from app.engine import config, hyde, text_to_cypher
 from app.extraction.resolver import EntityResolver
 from app.retrieval.cache import get_semantic_cache
+from app.graph.correction_patch_layer import serving_cache_version
 from app.retrieval.context import ContextAssembler
 from app.retrieval.intent import IntentClassifier
 from app.retrieval.planner import ExecutionPlan, get_planner
@@ -941,9 +942,10 @@ class RetrievalOrchestrator:
         comp_cache = ComponentMetric("semantic_cache_lookup", time.perf_counter())
         t_cache_start = time.perf_counter()
         cache = get_semantic_cache()
+        cache_version = serving_cache_version(self._corpus_version)  # corpus + patch generation, fixed for this request
         cached_entry = None
         try:
-            cached_entry = (cache.lookup(effective_query, corpus_version=self._corpus_version, user_id=user_id, tenant_id=tenant_id)
+            cached_entry = (cache.lookup(effective_query, corpus_version=cache_version, user_id=user_id, tenant_id=tenant_id)
                             if os.environ.get('AMC_VERIFIED_SERVING_MODE','off') != 'enforce' else None)
         except Exception as exc:
             log_step_debug(logger, "CACHE_LOOKUP_NOTICE", "Cache lookup notice: %s", exc)
@@ -1558,7 +1560,7 @@ class RetrievalOrchestrator:
                     "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in context.sources],
                     "structured_rows": synthesis.structured_rows,
                 },
-                corpus_version=self._corpus_version,
+                corpus_version=cache_version,
                 user_id=user_id,
                 tenant_id=tenant_id,
             )
@@ -1751,9 +1753,10 @@ class RetrievalOrchestrator:
 
         # ── Step 1: Semantic cache lookup ─────────────────────────────────
         cache = get_semantic_cache()
+        cache_version = serving_cache_version(self._corpus_version)  # corpus + patch generation, fixed for this request
         cached_entry = None
         try:
-            cached_entry = (cache.lookup(effective_query, corpus_version=self._corpus_version, user_id=user_id, tenant_id=tenant_id)
+            cached_entry = (cache.lookup(effective_query, corpus_version=cache_version, user_id=user_id, tenant_id=tenant_id)
                             if os.environ.get('AMC_VERIFIED_SERVING_MODE','off') != 'enforce' else None)
         except Exception as exc:
             logger.debug("Cache lookup notice: %s", exc)
@@ -2444,7 +2447,7 @@ class RetrievalOrchestrator:
                         "graph_facts": [f.model_dump() if hasattr(f, "model_dump") else f for f in facts],
                         "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in context.sources],
                     },
-                    corpus_version=self._corpus_version,
+                    corpus_version=cache_version,
                     user_id=user_id,
                     tenant_id=tenant_id,
                 )

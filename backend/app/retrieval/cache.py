@@ -307,7 +307,9 @@ class SemanticQueryCache:
         
         retained_data = []
         for entry in self._cache_data:
-            if entry.get("corpus_version") != corpus_version:
+            entry_version = str(entry.get("corpus_version") or "")
+            # Entries are stamped "<corpus>|patches:<generation>" (serving_cache_version): match the corpus part too.
+            if entry_version != corpus_version and not entry_version.startswith(f"{corpus_version}|"):
                 retained_data.append(entry)
         
         self.clear()

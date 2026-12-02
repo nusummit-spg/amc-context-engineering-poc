@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from tests.live31 import support
 
-HEAD = "017_query_evidence_feedback_v40"
+HEAD = "018_correction_patches_durable"
 BACKEND = Path(__file__).resolve().parents[2]
 
 # Tables that exist only in migrations (legacy, no ORM model) - not a defect.
@@ -43,6 +43,8 @@ def _models() -> dict:
     from app.core.database import Base as AppBase
     from app import schemas  # noqa: F401
     import amc_publication.journal  # noqa: F401
+    import amc_publication.fin40  # noqa: F401  (016 fin plane models; without this the test depended on run order)
+    import amc_publication.evidence40  # noqa: F401  (017 evidence + feedback models)
     from amc_publication.models import Base as PubBase
     out = {}
     for base in (AppBase, PubBase):
@@ -186,12 +188,20 @@ def test_downgrade_to_014_then_upgrade_again_on_a_disposable_database(live_pg):
     assert "revoked_tokens" in inspect(live_pg.engine).get_table_names()
 
 
-@pytest.mark.xfail(strict=True, raises=NotImplementedError,
-                   reason="PRE-EXISTING: migration 008 calls drop_constraint, which SQLite cannot ALTER. "
-                          "The Alembic chain is PostgreSQL-only; SQLite stays on init_db()/create_all in off mode. "
-                          "If this starts passing, remove the xfail and assert the 015 columns.")
-def test_whole_chain_on_sqlite_is_not_supported_today(tmp_path):
-    support.alembic_cmd(f"sqlite:///{(tmp_path / 'chain.db').as_posix()}", "upgrade", "head")
+def test_whole_chain_runs_on_sqlite(tmp_path):
+    """Migration 008 now uses batch_alter_table (amc-dev), so the full chain also upgrades a SQLite database."""
+    from sqlalchemy import create_engine
+    url = f"sqlite:///{(tmp_path / 'chain.db').as_posix()}"
+    support.alembic_cmd(url, "upgrade", "head")
+    engine = create_engine(url)
+    try:
+        assert _version(engine) == [HEAD]
+        tables = set(inspect(engine).get_table_names())
+        assert {"correction_patches", "query_evidence_v40", "fin_dataset_version_v40", "feedback_issues"} <= tables
+        cols = {c["name"] for c in inspect(engine).get_columns("feedback_issues")}
+        assert "tenant_id" in cols                                   # created by 015 (app schema alignment)
+    finally:
+        engine.dispose()
 
 
 # ---- startup guard against the real database (gate: engine and Alembic are the same DB) ------
@@ -204,7 +214,7 @@ def test_startup_guard_passes_on_the_migrated_database(live_pg):
 def test_startup_guard_blocks_a_database_left_at_014(live_pg):
     from app.core.db_runtime31 import verify_migrated_postgresql
     support.alembic_cmd(live_pg.url, "downgrade", "014_publication_scope_claim_v31")
-    with pytest.raises(RuntimeError, match="revision 017"):
+    with pytest.raises(RuntimeError, match="revision 018"):
         verify_migrated_postgresql(live_pg.engine)
 
 
