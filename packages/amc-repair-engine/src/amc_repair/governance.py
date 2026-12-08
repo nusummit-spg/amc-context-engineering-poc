@@ -129,8 +129,9 @@ class GovernanceBatch:
                         if graph_applied:
                             try:
                                 await self.graph.delete_shadow_patch(patch.patch_id)
-                            except Exception:
-                                pass
+                            except Exception as shadow_exc:
+                                log_step_warning(logger, "GOVERNANCE_BATCH", "Shadow patch cleanup failed for %s: %s",
+                                                 patch.patch_id, shadow_exc)
             elif patch.confidence >= threshold:
                 report.needs_review += 1
                 log_step_info(logger, "PATCH_RECOMMENDED_APPROVAL", "Patch %s recommended for human approval (confidence=%.2f, auto_approve_enabled=%s)", patch.patch_id, patch.confidence, self.config.auto_approve_enabled)

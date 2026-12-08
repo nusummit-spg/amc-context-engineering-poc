@@ -135,7 +135,7 @@ class RepairEngineIntegration:
                         fb_notes = fb_notes or fb_row.feedback_text
                         fb_cats = fb_row.selected_categories or []
                 except Exception as fb_err:
-                    logger.debug("Could not fetch ResponseFeedback for repair synthesis: %s", fb_err)
+                    log_step_warning(logger, "REPAIR_SYNTHESIS", "Could not read the feedback row used to build the correction claim: %s", fb_err)
 
                 try:
                     from app.schemas.query_evidence_table import QueryEvidence
@@ -151,8 +151,8 @@ class RepairEngineIntegration:
                                     extracted_q = get_ner_pipeline()._extract_entities(q_ev.query_text)
                                     if extracted_q:
                                         synth_entity = extracted_q[0]
-                            except Exception:
-                                pass
+                            except Exception as ner_exc:
+                                log_step_debug(logger, "REPAIR_SYNTHESIS", "NER entity fallback failed: %s", ner_exc)
                         if not synth_entity and q_ev.assembled_context_json:
                             ctx = q_ev.assembled_context_json
                             if isinstance(ctx, dict):
@@ -164,7 +164,7 @@ class RepairEngineIntegration:
                         if not synth_entity and q_ev.query_text:
                             synth_entity = "Thematic Fund" if "thematic" in q_ev.query_text.lower() else "AMC Scheme"
                 except Exception as q_err:
-                    logger.debug("Could not fetch QueryEvidence for repair synthesis: %s", q_err)
+                    log_step_warning(logger, "REPAIR_SYNTHESIS", "Could not read the query evidence used to build the correction claim: %s", q_err)
 
             if not (fb_notes and str(fb_notes).strip()):
                 logger.info(
@@ -233,7 +233,7 @@ class RepairEngineIntegration:
                     fb_actor_id = fb_row.actor_id
                     fb_query_text = fb_row.query_text
             except Exception as fb_lookup_err:
-                logger.debug("Feedback provenance lookup notice: %s", fb_lookup_err)
+                log_step_warning(logger, "REPAIR_PROVENANCE", "Could not read feedback provenance (feedback_id/actor/query) for the patch: %s", fb_lookup_err)
 
             try:
                 from app.schemas.query_evidence_table import QueryEvidence
@@ -243,7 +243,7 @@ class RepairEngineIntegration:
                     fb_tenant_id = getattr(qe_row, "tenant_id", None)
                     fb_actor_id = fb_actor_id or getattr(qe_row, "user_id", None)
             except Exception as qe_lookup_err:
-                logger.debug("QueryEvidence provenance lookup notice: %s", qe_lookup_err)
+                log_step_warning(logger, "REPAIR_PROVENANCE", "Could not read query-evidence provenance (tenant/user) for the patch: %s", qe_lookup_err)
 
         settings = get_settings()
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -357,8 +357,8 @@ class RepairEngineIntegration:
                         try:
                             from app.feedback import get_ner_pipeline
                             entity_aliases.extend(get_ner_pipeline()._extract_entities(fb_query_text))
-                        except Exception:
-                            pass
+                        except Exception as ner_exc:
+                            log_step_debug(logger, "REPAIR_ENTITY_ALIASES", "NER alias extraction failed: %s", ner_exc)
                     try:
                         from app.api.routes.feedback import _filter_clean_entity_aliases
                         dedup_aliases = _filter_clean_entity_aliases(entity_aliases, entity_str, entity_name_str)
@@ -497,7 +497,7 @@ class RepairEngineIntegration:
                             p_layer._mem_store[k] = p_dict
                         p_layer._db_save(p_dict)
                     except Exception as p_sync_err:
-                        logger.debug("Local patch store sync notice: %s", p_sync_err)
+                        log_step_warning(logger, "PATCH_STORE_SYNC", "Patch was created by the repair engine but not saved to the local patch store: %s", p_sync_err)
 
                     await self._sync_inprocess_engine(
                         patch_id=patch_id,
@@ -548,7 +548,7 @@ class RepairEngineIntegration:
                 get_semantic_cache().clear()
                 log_step_info(logger, "CACHE_CLEARED", "Step 4: Cleared semantic cache for %s so patched truth is immediately live", record.response_id)
             except Exception as cache_exc:
-                log_step_debug(logger, "CACHE_CLEAR_NOTICE", "Could not clear semantic cache: %s", cache_exc)
+                log_step_warning(logger, "CACHE_CLEAR_NOTICE", "Could not clear semantic cache (answers may be stale): %s", cache_exc)
 
             # R05 FIX: DISABLED - Ingest synthetic patch chunk into vector store
             # 
@@ -625,7 +625,7 @@ class RepairEngineIntegration:
                                     gate_details["rejection_reasons"]
                                 )
                             except Exception:
-                                pass
+                                logger.debug("Validation metrics notice", exc_info=True)
                             result.setdefault("auto_approval_blocked_reasons", {})[patch_id] = gate_details["rejection_reasons"]
                             continue
                         outcome = await apply_auto_approval_to_patch(
@@ -683,8 +683,8 @@ class RepairEngineIntegration:
                             patch_confs.append(float(p_item.confidence))
                     if patch_confs:
                         proposal_conf_override = min(patch_confs)
-                except Exception:
-                    pass
+                except Exception as conf_exc:
+                    log_step_debug(logger, "PROPOSAL_CONFIDENCE", "Could not derive proposal confidence from patches: %s", conf_exc)
                 if proposal_conf_override is None and isinstance(feedback_validation_result, dict):
                     if feedback_validation_result.get("status") != "VALIDATED":
                         proposal_conf_override = float(
@@ -712,7 +712,7 @@ class RepairEngineIntegration:
                     is_auto_approved,
                 )
             except Exception as prop_exc:
-                logger.debug("Repair proposal creation notice: %s", prop_exc)
+                log_step_error(logger, "PROPOSAL_CREATED", "Repair proposal was NOT created (governance will not see this repair): %s", prop_exc, exc_info=True)
 
             if is_auto_activated:
                 try:
@@ -722,7 +722,7 @@ class RepairEngineIntegration:
                     db.commit()
                     log_step_info(logger, "UNIFIED_RECORD_RESOLVED", "Step 7: Marked Unified Evaluation Record %s as resolved", record.response_id)
                 except Exception as rec_exc:
-                    logger.debug("Unified record status update notice: %s", rec_exc)
+                    log_step_warning(logger, "UNIFIED_RECORD_RESOLVED", "Could not update the unified evaluation record status: %s", rec_exc)
 
             # Link repair outcome back to FeedbackIssue so frontend reflects the new status
             try:
@@ -781,7 +781,7 @@ class RepairEngineIntegration:
                             get_feedback_cache().invalidate_issue(issue.issue_id)
                             get_issue_matcher().sync_open_issues(db)
                         except Exception as cache_err:
-                            logger.debug("Cache invalidation notice in repair_integration: %s", cache_err)
+                            log_step_warning(logger, "ISSUE_CACHE_INVALIDATION", "Could not refresh feedback/issue caches after the repair: %s", cache_err)
 
             except Exception as issue_sync_err:
                 log_step_warning(
@@ -824,7 +824,7 @@ class RepairEngineIntegration:
                     entity_name=entity_name,
                 )
         except Exception as re_sync_err:
-            logger.debug("In-process RepairEngine sync notice: %s", re_sync_err)
+            log_step_warning(logger, "REPAIR_ENGINE_SYNC", "In-process repair engine did not record the patch: %s", re_sync_err)
 
     async def _create_patch_via_api(
         self,
@@ -900,7 +900,7 @@ class RepairEngineIntegration:
             logger.warning("Repair engine timeout (%.1f seconds)", self.timeout)
             return None
         except Exception as exc:
-            logger.debug("Repair engine communication notice: %s", exc)
+            log_step_warning(logger, "REPAIR_SERVICE_CALL", "Repair service call failed: %s", exc)
             return None
     
     async def get_patches_for_entities(
@@ -1085,7 +1085,7 @@ async def trigger_repair_on_feedback(
                     p.provenance["validation_details"] = validation_result.get("validation_details")
                     await p_layer._update_patch(p.patch_id, p)
         except Exception as prov_err:
-            logger.debug("Could not propagate FAILED status to provisional patch: %s", prov_err)
+            log_step_warning(logger, "VALIDATION_FAILED_SYNC", "Could not mark the provisional patch FAILED after validation rejected it: %s", prov_err)
 
         return {
             "success": False,

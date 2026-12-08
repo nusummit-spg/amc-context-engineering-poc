@@ -115,7 +115,7 @@ class RedisAdapter(CacheAdapter):
                     return json.loads(val)
                 return None
             except Exception as exc:
-                logger.debug("Redis get error (%s), using fallback", exc)
+                logger.warning("Redis get error (%s), using fallback", exc)
         return await self._fallback.get(key)
 
     async def set(self, key: str, value: Dict[str, Any], ttl_seconds: Optional[int] = None) -> bool:
@@ -140,7 +140,7 @@ class RedisAdapter(CacheAdapter):
                 await self._fallback.set(key, value, ttl_seconds)
                 return True
             except Exception as exc:
-                logger.debug("Redis set error (%s), using fallback", exc)
+                logger.warning("Redis set error (%s), using fallback", exc)
         return await self._fallback.set(key, value, ttl_seconds)
 
     async def delete(self, key: str) -> bool:
@@ -158,7 +158,7 @@ class RedisAdapter(CacheAdapter):
                 await self._fallback.delete(key)
                 return bool(res > 0)
             except Exception as exc:
-                logger.debug("Redis delete error (%s), using fallback", exc)
+                logger.warning("Redis delete error (%s), using fallback", exc)
         return await self._fallback.delete(key)
 
     async def get_keys_by_pattern(self, pattern: str) -> List[str]:
@@ -178,7 +178,7 @@ class RedisAdapter(CacheAdapter):
                 if keys:
                     return keys
             except Exception as exc:
-                logger.debug("Redis scan error (%s), using fallback", exc)
+                logger.warning("Redis scan error (%s), using fallback", exc)
         return await self._fallback.get_keys_by_pattern(pattern)
 
     async def close(self):

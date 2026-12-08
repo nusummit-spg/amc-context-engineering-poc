@@ -50,6 +50,9 @@ __all__ = [
 ]
 
 
+_engine_logger = get_repair_logger("engine")
+
+
 class RepairEngine:
     """
     Main interface coordinating repair engine capabilities.
@@ -171,16 +174,23 @@ class RepairEngine:
 
         patch = await self.patch_layer.get_patch(patch_id)
         if not patch:
+            log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Promote of %s skipped: patch not in the repair-engine store", patch_id)
             return False
 
         if patch.status == PatchStatus.PENDING:
+            log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Promote of %s refused: still PENDING (approve first)", patch_id)
             return False
         if patch.status == PatchStatus.ACTIVE and patch.can_serve():
+            log_step_info(_engine_logger, "ENGINE_PROMOTE", "Patch %s already ACTIVE", patch_id)
             return True
+        log_step_info(_engine_logger, "ENGINE_PROMOTE", "Promoting %s (%s.%s -> %s) from %s by %s", patch_id,
+                      patch.entity_id, patch.attribute, patch.corrected_value,
+                      getattr(patch.status, "value", patch.status), actor or "system")
 
         if patch.status == PatchStatus.APPROVED:
             staged = await self.patch_layer.stage_patch(patch_id, actor=actor)
             if not staged:
+                log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Could not stage %s", patch_id)
                 return False
             patch = await self.patch_layer.get_patch(patch_id)
 
@@ -191,8 +201,10 @@ class RepairEngine:
                 attribute=patch.attribute,
                 value=patch.corrected_value,
             )
-        except Exception:
+        except Exception as graph_exc:
             graph_applied = False
+            log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Graph write for %s failed; serving from the patch layer only: %s",
+                             patch_id, graph_exc)
 
         effective_receipt = receipt or {
             "receipt_id": f"rcpt_{patch_id}",
@@ -205,19 +217,23 @@ class RepairEngine:
         if patch.status == PatchStatus.STAGED:
             verified = await self.patch_layer.verify_patch(patch_id, receipt=effective_receipt, actor=actor)
             if not verified:
+                log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Could not verify %s", patch_id)
                 return False
             patch = await self.patch_layer.get_patch(patch_id)
 
         if patch.status == PatchStatus.VERIFIED:
             activated = await self.patch_layer.activate_patch(patch_id, receipt=effective_receipt, actor=actor)
             if not activated:
+                log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Could not activate %s", patch_id)
                 return False
 
         if graph_applied:
             try:
                 await self.graph.delete_shadow_patch(patch_id)
-            except Exception:
-                pass
+            except Exception as shadow_exc:
+                log_step_warning(_engine_logger, "ENGINE_PROMOTE", "Shadow patch cleanup failed for %s: %s", patch_id, shadow_exc)
+        log_step_info(_engine_logger, "ENGINE_PROMOTE", "Patch %s ACTIVE (graph_applied=%s, receipt=%s)", patch_id,
+                      bool(graph_applied), effective_receipt.get("receipt_id"))
         return True
 
     async def run_governance_batch(

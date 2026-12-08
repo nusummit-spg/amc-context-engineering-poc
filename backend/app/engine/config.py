@@ -34,7 +34,8 @@ CORPUS_DIR     = REPO_ROOT / "Docs" / "selected_source_documents"
 # included so the gazetteer is still populated when those exports are absent.
 TAXONOMY_SOURCE_DIRS = [AMFI_DIR, SUBCLASS_DIR, CORPUS_DIR]
 FAISS_DIR      = PROJECT_ROOT / "faiss_indexes"
-LOG_DIR        = PROJECT_ROOT / "logs"
+from app.core.log_paths import log_dir as _backend_log_dir
+LOG_DIR        = _backend_log_dir()          # backend/logs (was app/engine/logs, a second log folder)
 for d in (FAISS_DIR, LOG_DIR, TAXONOMY_BACKUP_DIR):
     try:
         d.mkdir(parents=True, exist_ok=True)
@@ -76,7 +77,7 @@ GROQ_VISION_RPM = int(os.environ.get("GROQ_VISION_RPM", "50"))
 # ── SMART EXTRACTION — the actual rate-limit fix ────────────────────────────
 SMART_EXTRACTION = os.environ.get("SMART_EXTRACTION", "true").lower() == "true"
 LOCAL_TEXT_SUFFICIENCY_THRESHOLD = int(os.environ.get("LOCAL_TEXT_SUFFICIENCY_THRESHOLD", "400"))
-EXTRACTION_CACHE_DIR = PROJECT_ROOT / "logs" / "extraction_cache"
+EXTRACTION_CACHE_DIR = LOG_DIR / "extraction_cache"
 try:
     EXTRACTION_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 except Exception:

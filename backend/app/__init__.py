@@ -9,6 +9,12 @@
 # _lock._recursion_count() is called on _thread.RLock which has no such attribute in 3.12+.
 """Initialization module for app package."""
 
+# Logs: one folder (backend/logs, or AMC_LOG_DIR). Set before amc_repair / feedback_loop are imported anywhere,
+# because they create their log files on first use from REPAIR_LOG_DIR / FEEDBACK_LOG_DIR.
+from app.core.log_paths import point_packages_at_log_dir as _point_packages_at_log_dir
+
+_point_packages_at_log_dir()
+
 try:
     import multiprocess.resource_tracker as _rt
     if hasattr(_rt, "ResourceTracker"):

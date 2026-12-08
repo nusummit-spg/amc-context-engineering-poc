@@ -798,8 +798,8 @@ async def reject_patch(
         
         try:
             await engine.graph.delete_shadow_patch(patch_id)
-        except Exception:
-            pass
+        except Exception as shadow_exc:
+            log_step_warning(logger, "PATCH_REJECT", "Shadow patch cleanup failed for %s: %s", patch_id, shadow_exc)
 
         success = await engine.reject_correction(patch_id)
         

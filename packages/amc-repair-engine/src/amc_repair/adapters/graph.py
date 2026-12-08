@@ -142,7 +142,7 @@ class Neo4jAdapter(GraphAdapter):
                     record = res.single()
                     return True
             except Exception as exc:
-                logger.debug("Neo4j patch query error (%s), fallback used", exc)
+                logger.warning("Neo4j patch query error (%s), fallback used", exc)
                 return True
         return True
 
@@ -168,7 +168,7 @@ class Neo4jAdapter(GraphAdapter):
                     if record:
                         return record["val"]
             except Exception as exc:
-                logger.debug("Neo4j property query error (%s), fallback used", exc)
+                logger.warning("Neo4j property query error (%s), fallback used", exc)
         return await self._fallback.get_entity_property(entity_id, attribute)
 
     async def create_shadow_patch(self, entity_id: str, patch_id: str, attribute: str, value: Any) -> bool:
@@ -202,7 +202,7 @@ class Neo4jAdapter(GraphAdapter):
                     record = res.single()
                     return bool(record and record["created"] > 0)
             except Exception as exc:
-                logger.debug("Neo4j create_shadow_patch notice (%s), fallback used", exc)
+                logger.warning("Neo4j create_shadow_patch notice (%s), fallback used", exc)
                 return True
         return True
 
@@ -228,7 +228,7 @@ class Neo4jAdapter(GraphAdapter):
                     record = res.single()
                     return bool(record and record["deleted"] > 0)
             except Exception as exc:
-                logger.debug("Neo4j delete_shadow_patch notice (%s), fallback used", exc)
+                logger.warning("Neo4j delete_shadow_patch notice (%s), fallback used", exc)
                 return True
         return True
 

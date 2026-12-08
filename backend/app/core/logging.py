@@ -19,6 +19,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Optional
 
+from app.core.log_paths import log_dir as backend_log_dir, resolve_log_path  # noqa: F401  (re-exported)
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
@@ -369,8 +370,8 @@ def log_v2_query_audit(audit_data: dict, log_dir: Optional[Path | str] = None) -
     print(f"  Latencies (ms)    : NER={lat_ner:.1f}ms | Graph={lat_graph:.1f}ms | Vector={lat_vector:.1f}ms | Assembly={lat_asm:.1f}ms | LLM={lat_llm:.1f}ms | Total={lat_total:.1f}ms", flush=True)
     print("================================================================================\n", flush=True)
 
-    # Ensure log directory exists (reused if exists, created if not)
-    base_dir = ensure_log_directory(Path(log_dir) if log_dir else Path("logs"))
+    # Ensure log directory exists (reused if exists, created if not). Always the backend log folder, never CWD-relative.
+    base_dir = ensure_log_directory(resolve_log_path(log_dir))
     target_dir = base_dir if base_dir.is_dir() else base_dir.parent
     safe_ts = timestamp.replace(":", "-")
     audit_file = target_dir / f"query_execution_audit_{safe_ts}.jsonl"
@@ -379,6 +380,25 @@ def log_v2_query_audit(audit_data: dict, log_dir: Optional[Path | str] = None) -
             f.write(json.dumps(audit_data, ensure_ascii=False) + "\n")
     except Exception as exc:
         print(f"  [V2 Audit Log Warning] Could not write to {audit_file.name}: {exc}", flush=True)
+
+
+class _AlreadyPrintedByPackageFilter(logging.Filter):
+    """Drop a record from the root console when its own logger chain already printed it to the terminal.
+
+    The amc_repair and feedback_loop packages attach their own console handler and still propagate to the root, so
+    every repair/feedback line appeared twice on the terminal. Files are unaffected: each still gets the record once.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        lg = logging.getLogger(record.name)
+        while lg is not None and lg is not logging.root:
+            for h in lg.handlers:
+                if type(h) is logging.StreamHandler and getattr(h, "stream", None) in (sys.stdout, sys.stderr):
+                    return False
+            if not lg.propagate:
+                break
+            lg = lg.parent
+        return True
 
 
 def setup_logging(
@@ -424,11 +444,15 @@ def setup_logging(
         console_handler.setFormatter(JSONFormatter())
     else:
         console_handler.setFormatter(DetailedConsoleFormatter())
+    console_handler.addFilter(_AlreadyPrintedByPackageFilter())
     root_logger.addHandler(console_handler)
 
-    # Target directory resolution
-    base_dir_path = ensure_log_directory(log_dir or "logs")
+    # Target directory resolution: relative settings ("logs", "logs/app.log") are anchored to backend/logs, not to
+    # the directory the server happened to be started from.
+    base_dir_path = ensure_log_directory(resolve_log_path(log_dir))
     effective_dir = base_dir_path if base_dir_path.is_dir() else base_dir_path.parent
+    log_file = str(resolve_log_path(log_file)) if log_file else None
+    json_log_file = str(resolve_log_path(json_log_file)) if json_log_file else None
 
     # 2. Persistent Text File Handler (.log format)
     if enable_file_logging:

@@ -37,6 +37,28 @@ from app.services.promotion_service import PromotionService
 
 logger = logging.getLogger("app.api.governance")
 
+from app.core.logging import log_step_debug, log_step_error, log_step_info, log_step_warning  # noqa: E402
+
+
+def _metric_notice(what: str) -> None:
+    """Validation metrics are best-effort; a failure must still be visible when debugging."""
+    logger.debug("Validation metrics notice (%s)", what, exc_info=True)
+
+
+def _clear_serving_caches(patch_id: str, step: str) -> None:
+    """Clear the answer caches after a patch goes live; each failure is logged (a stale cache = a stale answer)."""
+    for name, fn in (
+        ("semantic_cache", lambda: __import__("app.retrieval.cache", fromlist=["get_semantic_cache"]).get_semantic_cache().clear()),
+        ("intent_cache", lambda: __import__("app.engine.intent_cache", fromlist=["clear_cache"]).clear_cache()),
+        ("pending_feedback_cache", lambda: __import__("app.feedback.intent_matcher", fromlist=["clear_pending_feedback_cache"]).clear_pending_feedback_cache(suppress_prior_feedbacks=False)),
+    ):
+        try:
+            fn()
+        except Exception as exc:
+            log_step_warning(logger, step, "Could not clear %s after patch %s went live (answers may be stale): %s",
+                             name, patch_id, exc)
+    log_step_info(logger, step, "Serving caches cleared after patch %s went live", patch_id)
+
 router = APIRouter(prefix="/governance", tags=["governance"])
 
 
@@ -232,10 +254,15 @@ async def _sync_approve_to_microservice(
                     res = await client.post(f"{repair_url}/api/patches/{patch.patch_id}/approve", headers=headers)
             if res.status_code == 200 and isinstance(patch.provenance, dict):
                 patch.provenance["_ms_synced"] = True
+                log_step_info(logger, "GOV_MS_APPROVE_SYNC", "Approval of %s synced to repair service by %s", patch.patch_id, actor)
                 return True
+            if res.status_code != 200:
+                log_step_warning(logger, "GOV_MS_APPROVE_SYNC", "Repair service refused approval of %s: HTTP %s %s",
+                                 patch.patch_id, res.status_code, res.text[:200])
             return res.status_code == 200
     except Exception as ms_exc:
-        logger.debug("Repair microservice approve sync notice for %s: %s", patch.patch_id, ms_exc)
+        log_step_warning(logger, "GOV_MS_APPROVE_SYNC", "Could not sync approval of %s to repair service: %s",
+                         patch.patch_id, ms_exc)
         return False
 
 
@@ -271,9 +298,15 @@ async def _sync_promote_to_microservice(
                     force_register=(res.status_code == 404),
                 ):
                     res = await client.post(url, headers=headers)
+            if res.status_code == 200:
+                log_step_info(logger, "GOV_MS_PROMOTE_SYNC", "Promotion of %s synced to repair service by %s", patch.patch_id, actor)
+            else:
+                log_step_warning(logger, "GOV_MS_PROMOTE_SYNC", "Repair service refused promotion of %s: HTTP %s %s",
+                                 patch.patch_id, res.status_code, res.text[:200])
             return res.status_code == 200
     except Exception as ms_prom_exc:
-        logger.debug("Repair microservice promote sync notice for %s: %s", patch.patch_id, ms_prom_exc)
+        log_step_warning(logger, "GOV_MS_PROMOTE_SYNC", "Could not sync promotion of %s to repair service: %s",
+                         patch.patch_id, ms_prom_exc)
         return False
 
 
@@ -305,7 +338,7 @@ async def apply_auto_approval_to_patch(
                 from app.validation.metrics import get_validation_metrics
                 get_validation_metrics().record_four_eyes_proposer_unknown()
             except Exception:
-                pass
+                _metric_notice("validation metrics")
 
         if (proposer_username and proposer_username == actor) or (proposer_id and proposer_id == actor):
             logger.warning(
@@ -319,7 +352,7 @@ async def apply_auto_approval_to_patch(
                 metrics.record_four_eyes_violation()
                 metrics.record_auto_approval_blocked(["four_eyes_policy_violation"])
             except Exception:
-                pass
+                _metric_notice("validation metrics")
             return {"approved": False, "activated": False, "reason": "four_eyes_policy_violation"}
 
         # TODO(phase2.1): populate feedback_validated_by when an independent human validator identity is tracked
@@ -343,7 +376,7 @@ async def apply_auto_approval_to_patch(
                 metrics.record_four_eyes_violation()
                 metrics.record_auto_approval_blocked(["four_eyes_policy_violation"])
             except Exception:
-                pass
+                _metric_notice("validation metrics")
             return {"approved": False, "activated": False, "reason": "four_eyes_policy_violation"}
 
         if prov.get("feedback_validation_status") != "VALIDATED":
@@ -355,14 +388,18 @@ async def apply_auto_approval_to_patch(
                 from app.validation.metrics import get_validation_metrics
                 get_validation_metrics().record_auto_approval_blocked(["missing_independent_validation"])
             except Exception:
-                pass
+                _metric_notice("validation metrics")
             return {"approved": False, "activated": False, "reason": "missing_independent_validation"}
 
     current_status = patch.status if hasattr(patch, "status") else PatchStatus.PENDING
     if isinstance(current_status, str):
         current_status = PatchStatus(current_status)
     if current_status != PatchStatus.PENDING:
+        log_step_info(logger, "GOV_AUTO_APPROVE", "Skipped %s: status is %s, not PENDING", patch.patch_id, current_status.value)
         return {"approved": False, "activated": False, "reason": f"status_{current_status.value}"}
+    log_step_info(logger, "GOV_AUTO_APPROVE", "Auto-approving %s (%s.%s -> %s, confidence=%s) as %s",
+                  patch.patch_id, patch.entity_id, patch.attribute, patch.corrected_value,
+                  getattr(patch, "confidence", None), actor)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     base_prov = patch.provenance if isinstance(patch.provenance, dict) else {}
@@ -400,7 +437,8 @@ async def apply_auto_approval_to_patch(
             await re_engine.patch_layer.cache.set(re_engine.patch_layer._key(patch.patch_id), ms_patch.to_dict())
             await re_engine.approve_correction(patch.patch_id, actor=actor)
     except Exception as re_exc:
-        logger.debug("In-process RepairEngine auto-approve sync notice: %s", re_exc)
+        log_step_warning(logger, "GOV_AUTO_APPROVE", "In-process repair engine did not record approval of %s: %s",
+                         patch.patch_id, re_exc)
 
     # Sync approval to repair microservice when configured
     if await _sync_approve_to_microservice(
@@ -431,6 +469,8 @@ async def apply_auto_approval_to_patch(
             except Exception as q_exc:
                 logger.warning("Auto-approval queued-publication deferred for %s: %s", patch.patch_id, q_exc)
         log_governance_audit("AUTO_APPROVE", patch.patch_id, actor, {"mode": mode, "work_id": work_id})
+        log_step_info(logger, "GOV_AUTO_APPROVE", "Approved %s; activation goes through publication (mode=%s, work_id=%s)",
+                      patch.patch_id, mode, work_id)
         return {"approved": True, "activated": False, "work_id": work_id, "mode": mode}
 
     receipt = {
@@ -446,13 +486,16 @@ async def apply_auto_approval_to_patch(
     verified = staged and await patch_layer.verify_patch(patch.patch_id, receipt=receipt)
     activated = verified and await patch_layer.activate_patch(patch.patch_id, receipt=receipt)
     if not activated:
+        log_step_warning(logger, "GOV_AUTO_APPROVE", "Approved %s but activation stopped (staged=%s verified=%s activated=%s)",
+                         patch.patch_id, staged, verified, activated)
         return {"approved": True, "activated": False, "mode": mode}
 
     if re_engine is not None:
         try:
             await re_engine.promote_patch(patch.patch_id, actor=actor, receipt=receipt)
         except Exception as re_prom_exc:
-            logger.debug("In-process RepairEngine auto-promote sync notice: %s", re_prom_exc)
+            log_step_warning(logger, "GOV_AUTO_APPROVE", "In-process repair engine did not record promotion of %s: %s",
+                             patch.patch_id, re_prom_exc)
 
     await _sync_promote_to_microservice(
         patch,
@@ -461,17 +504,10 @@ async def apply_auto_approval_to_patch(
         repair_service_url=repair_service_url,
     )
 
-    for cache_fn in (
-        lambda: __import__("app.retrieval.cache", fromlist=["get_semantic_cache"]).get_semantic_cache().clear(),
-        lambda: __import__("app.engine.intent_cache", fromlist=["clear_cache"]).clear_cache(),
-        lambda: __import__("app.feedback.intent_matcher", fromlist=["clear_pending_feedback_cache"]).clear_pending_feedback_cache(suppress_prior_feedbacks=False),
-    ):
-        try:
-            cache_fn()
-        except Exception:
-            pass
+    _clear_serving_caches(patch.patch_id, "GOV_AUTO_APPROVE")
 
     log_governance_audit("AUTO_APPROVE_ACTIVE", patch.patch_id, actor, receipt)
+    log_step_info(logger, "GOV_AUTO_APPROVE", "Patch %s approved and ACTIVE (receipt=%s)", patch.patch_id, receipt["receipt_id"])
     return {"approved": True, "activated": True, "receipt": receipt, "mode": mode}
 
 
@@ -609,7 +645,7 @@ async def get_pending_corrections(
                                 )
                             )
     except Exception as exc:
-        logger.debug("Microservice pending sync notice: %s", exc)
+        log_step_warning(logger, "GOV_LIST", "Could not sync pending patches from repair service: %s", exc)
 
     # Load fund master for friendly entity name resolution
     fund_names_by_isin = {}
@@ -618,7 +654,7 @@ async def get_pending_corrections(
         matcher = get_fund_name_matcher()
         fund_names_by_isin = {f["isin"]: f["fund_name"] for f in matcher.fund_master}
     except Exception:
-        pass
+        logger.debug("Fund-name lookup for display failed", exc_info=True)
 
     proposals = []
     for patch in pending_patches:
@@ -727,7 +763,7 @@ async def _find_or_sync_patch(patch_id: str) -> Optional[CorrectionPatch]:
             await patch_layer._update_patch(patch_id, patch)
             return patch
     except Exception as exc:
-        logger.debug("In-process RepairEngine lookup notice for %s: %s", patch_id, exc)
+        log_step_warning(logger, "GOV_LOOKUP", "In-process repair engine lookup failed for %s: %s", patch_id, exc)
 
     # Try repair microservice over HTTP
     try:
@@ -760,7 +796,7 @@ async def _find_or_sync_patch(patch_id: str) -> Optional[CorrectionPatch]:
                     await patch_layer._update_patch(patch_id, patch)
                     return patch
     except Exception as exc:
-        logger.debug("Repair microservice lookup notice for %s: %s", patch_id, exc)
+        log_step_warning(logger, "GOV_LOOKUP", "Repair service lookup failed for %s: %s", patch_id, exc)
 
     return None
 
@@ -813,7 +849,7 @@ async def get_approved_corrections(
                                 )
                             )
     except Exception as exc:
-        logger.debug("Microservice approved sync notice: %s", exc)
+        log_step_warning(logger, "GOV_LIST", "Could not sync approved patches from repair service: %s", exc)
 
     fund_names_by_isin = {}
     try:
@@ -821,7 +857,7 @@ async def get_approved_corrections(
         matcher = get_fund_name_matcher()
         fund_names_by_isin = {f["isin"]: f["fund_name"] for f in matcher.fund_master}
     except Exception:
-        pass
+        logger.debug("Fund-name lookup for display failed", exc_info=True)
 
     return [_build_proposal_item(p, fund_names_by_isin) for p in approved_patches]
 
@@ -858,7 +894,7 @@ def get_correction_detail(
         if patch.entity_id in matcher.isin_to_fund:
             fund_name = matcher.isin_to_fund[patch.entity_id]["fund_name"]
     except Exception:
-        pass
+        logger.debug("Fund-name lookup for display failed", exc_info=True)
 
     risk = assess_risk_level(patch.confidence, patch.canonical_value, patch.corrected_value)
     evidence = []
@@ -934,13 +970,18 @@ async def approve_correction(
         HTTPException(403): If proposer attempts to approve their own patch
     """
     require_approval_role(current_user)
+    log_step_info(logger, "GOV_APPROVE", "Approve requested for %s by %s", patch_id, current_user.username)
     patch_layer = get_correction_patch_layer()
     patch = await _find_or_sync_patch(patch_id)
     if not patch:
+        log_step_warning(logger, "GOV_APPROVE", "Approve failed: patch %s not found in any patch store", patch_id)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Patch {patch_id} not found"
         )
+    log_step_info(logger, "GOV_APPROVE", "Patch %s found: %s.%s -> %s (status=%s, confidence=%s)", patch_id,
+                  patch.entity_id, patch.attribute, patch.corrected_value,
+                  getattr(patch.status, "value", patch.status), getattr(patch, "confidence", None))
     
     # A04: Four-eyes enforcement - approver cannot be proposer
     violating_proposer = _extract_four_eyes_violation(patch, current_user)
@@ -954,7 +995,7 @@ async def approve_correction(
             from app.validation.metrics import get_validation_metrics
             get_validation_metrics().record_four_eyes_violation()
         except Exception:
-            pass
+            _metric_notice("validation metrics")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Four-eyes policy violation: Cannot approve your own patch (proposed by {violating_proposer})",
@@ -984,7 +1025,7 @@ async def approve_correction(
             await re_engine.patch_layer.cache.set(re_engine.patch_layer._key(patch_id), ms_patch.to_dict())
             await re_engine.approve_correction(patch_id, actor=current_user.username)
     except Exception as re_exc:
-        logger.debug("In-process RepairEngine approve sync notice: %s", re_exc)
+        log_step_warning(logger, "GOV_APPROVE", "In-process repair engine did not record approval of %s: %s", patch_id, re_exc)
 
     if await _sync_approve_to_microservice(
         patch,
@@ -1005,8 +1046,11 @@ async def approve_correction(
                     prop.reviewed_by = current_user.username
                     prop.reviewed_at = datetime.utcnow().isoformat() + "Z"
                     db_sess.commit()
+                    log_step_info(logger, "GOV_APPROVE", "Repair proposal %s marked approved", prop.proposal_id)
+                elif not prop:
+                    log_step_info(logger, "GOV_APPROVE", "No repair proposal linked to response %s", resp_id)
     except Exception as db_exc:
-        logger.debug("RepairProposal approve sync notice: %s", db_exc)
+        log_step_warning(logger, "GOV_APPROVE", "Could not mark the repair proposal for %s approved: %s", patch_id, db_exc)
 
     comment = payload.comment if payload else None
     log_governance_audit("APPROVE", patch_id, current_user.username, {"comment": comment})
@@ -1049,8 +1093,11 @@ async def reject_correction(
             detail=f"Patch {patch_id} not found"
         )
 
+    log_step_info(logger, "GOV_REJECT", "Reject requested for %s (%s.%s) by %s", patch_id, patch.entity_id,
+                  patch.attribute, current_user.username)
     deleted = patch_layer.delete_patch(patch_id)
     if not deleted:
+        log_step_error(logger, "GOV_REJECT", "Could not delete patch %s", patch_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to delete patch {patch_id}"
@@ -1060,7 +1107,7 @@ async def reject_correction(
         from app.adapters_config import get_repair_engine
         await get_repair_engine().reject_correction(patch_id, actor=current_user.username)
     except Exception as re_exc:
-        logger.debug("In-process RepairEngine reject sync notice: %s", re_exc)
+        log_step_warning(logger, "GOV_REJECT", "In-process repair engine did not record rejection of %s: %s", patch_id, re_exc)
 
     reason = payload.reason if payload else (payload.comment if payload else "Rejected by compliance officer")
     try:
@@ -1075,15 +1122,19 @@ async def reject_correction(
                 tenant_id=getattr(current_user, "tenant_id", None),
             )
             async with httpx.AsyncClient(timeout=3.0) as client:
-                await client.post(
+                ms_res = await client.post(
                     f"{repair_url}/api/patches/{patch_id}/reject",
                     json={"reason": reason},
                     headers=headers,
                 )
+            if ms_res.status_code >= 400:
+                log_step_warning(logger, "GOV_REJECT", "Repair service refused rejection of %s: HTTP %s %s",
+                                 patch_id, ms_res.status_code, ms_res.text[:200])
     except Exception as ms_exc:
-        logger.debug("Repair microservice reject sync notice: %s", ms_exc)
+        log_step_warning(logger, "GOV_REJECT", "Could not sync rejection of %s to repair service: %s", patch_id, ms_exc)
 
     log_governance_audit("REJECT", patch_id, current_user.username, {"reason": reason})
+    log_step_info(logger, "GOV_REJECT", "Patch %s rejected by %s (reason=%s)", patch_id, current_user.username, reason)
 
     return {
         "status": "rejected",
@@ -1118,12 +1169,15 @@ async def batch_approve_corrections(
     four_eyes_violations = []
 
     current_user_id = getattr(current_user, 'user_id', None) or current_user.username
+    log_step_info(logger, "GOV_BATCH", "Batch %s of %d patch(es) requested by %s", payload.action,
+                  len(payload.patch_ids), current_user.username)
 
     for pid in payload.patch_ids:
         try:
             # A04: Check four-eyes for each patch before action
             patch = await _find_or_sync_patch(pid)
             if not patch:
+                log_step_warning(logger, "GOV_BATCH", "Batch %s: patch %s not found", payload.action, pid)
                 failed.append({"patch_id": pid, "reason": "Patch not found"})
                 continue
             
@@ -1145,7 +1199,7 @@ async def batch_approve_corrections(
                         from app.validation.metrics import get_validation_metrics
                         get_validation_metrics().record_four_eyes_violation()
                     except Exception:
-                        pass
+                        _metric_notice("validation metrics")
                     continue
                 
                 from app.graph.correction_patch_layer import PatchStatus
@@ -1161,8 +1215,8 @@ async def batch_approve_corrections(
                 try:
                     from app.adapters_config import get_repair_engine
                     await get_repair_engine().approve_correction(pid, actor=current_user.username)
-                except Exception:
-                    pass
+                except Exception as re_exc:
+                    log_step_warning(logger, "GOV_BATCH", "In-process repair engine did not record approval of %s: %s", pid, re_exc)
                 if await _sync_approve_to_microservice(
                     patch,
                     current_user.username,
@@ -1177,8 +1231,8 @@ async def batch_approve_corrections(
                 try:
                     from app.adapters_config import get_repair_engine
                     await get_repair_engine().reject_correction(pid, actor=current_user.username)
-                except Exception:
-                    pass
+                except Exception as re_exc:
+                    log_step_warning(logger, "GOV_BATCH", "In-process repair engine did not record rejection of %s: %s", pid, re_exc)
                 try:
                     import httpx
                     from app.config import get_settings
@@ -1191,22 +1245,27 @@ async def batch_approve_corrections(
                             tenant_id=getattr(current_user, "tenant_id", None),
                         )
                         async with httpx.AsyncClient(timeout=3.0) as client:
-                            await client.post(
+                            ms_res = await client.post(
                                 f"{repair_url}/api/patches/{pid}/reject",
                                 json={"reason": payload.comment or "Batch rejected"},
                                 headers=headers,
                             )
-                except Exception:
-                    pass
+                        if ms_res.status_code >= 400:
+                            log_step_warning(logger, "GOV_BATCH", "Repair service refused rejection of %s: HTTP %s",
+                                             pid, ms_res.status_code)
+                except Exception as ms_exc:
+                    log_step_warning(logger, "GOV_BATCH", "Could not sync rejection of %s to repair service: %s", pid, ms_exc)
                 if ok:
                     succeeded.append(pid)
                     log_governance_audit("REJECT_BATCH", pid, current_user.username, {"comment": payload.comment})
                 else:
                     failed.append({"patch_id": pid, "reason": "Deletion failed"})
         except Exception as exc:
-            logger.warning("Batch action error on %s: %s", pid, exc)
+            log_step_error(logger, "GOV_BATCH", "Batch %s failed on %s: %s", payload.action, pid, exc, exc_info=True)
             failed.append({"patch_id": pid, "reason": str(exc)})
 
+    log_step_info(logger, "GOV_BATCH", "Batch %s done: %d succeeded, %d failed, %d four-eyes violations",
+                  payload.action, len(succeeded), len(failed), len(four_eyes_violations))
     return {
         "action": payload.action,
         "total": len(payload.patch_ids),
@@ -1282,7 +1341,7 @@ async def run_governance_batch(
                             if not patch_layer.get_patch_by_id(pid):
                                 await patch_layer._update_patch(pid, cp)
     except Exception as exc:
-        logger.debug("Microservice batch sync notice: %s", exc)
+        log_step_warning(logger, "GOV_RUN_BATCH", "Could not sync patches from repair service before the batch: %s", exc)
 
     total_evaluated = len(pending)
     if not auto_enabled:
@@ -1345,7 +1404,7 @@ async def run_governance_batch(
                     gate_details["rejection_reasons"]
                 )
             except Exception:
-                pass
+                _metric_notice("validation metrics")
         if eligible:
             if dry_run:
                 approved_patches.append(patch.patch_id)
@@ -1375,7 +1434,7 @@ async def run_governance_batch(
                                 prop.applied_at = now_iso
                             db.commit()
                     except Exception as db_exc:
-                        logger.debug("RepairProposal batch auto-approve sync notice: %s", db_exc)
+                        log_step_warning(logger, "GOV_RUN_BATCH", "Could not mark the repair proposal approved during the batch: %s", db_exc)
             else:
                 needs_review_patches.append(patch.patch_id)
         else:
@@ -1476,10 +1535,12 @@ async def promote_patch_direct(
         HTTPException(403): If patch not yet approved or self-promotion attempted
     """
     require_approval_role(current_user)
+    log_step_info(logger, "GOV_PROMOTE", "Promote requested for %s by %s", patch_id, current_user.username)
     patch_layer = get_correction_patch_layer()
     
     patch = await _find_or_sync_patch(patch_id)
     if not patch:
+        log_step_warning(logger, "GOV_PROMOTE", "Promote failed: patch %s not found in any patch store", patch_id)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Patch {patch_id} not found"
@@ -1494,10 +1555,15 @@ async def promote_patch_direct(
     
     # R06: Only allow promotion from APPROVED, STAGED, or VERIFIED states
     if current_status not in [PatchStatus.APPROVED, PatchStatus.STAGED, PatchStatus.VERIFIED]:
+        log_step_warning(logger, "GOV_PROMOTE", "Promote refused for %s: status is %s (needs APPROVED, STAGED or VERIFIED)",
+                         patch_id, getattr(current_status, "value", current_status))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Cannot promote patch in {current_status} status. Must be APPROVED, STAGED, or VERIFIED first."
         )
+    log_step_info(logger, "GOV_PROMOTE", "Patch %s: %s.%s -> %s, status=%s, approved by %s", patch_id, patch.entity_id,
+                  patch.attribute, patch.corrected_value, current_status.value,
+                  (patch.provenance or {}).get("approver_username") if isinstance(patch.provenance, dict) else None)
     
     # A04: Four-eyes for promotion - verify approver differs from promoter
     if hasattr(patch, 'provenance') and patch.provenance:
@@ -1539,6 +1605,7 @@ async def promote_patch_direct(
 
         log_governance_audit("PROMOTE_QUEUED", patch_id, current_user.username,
                              {"work_id": work_id})
+        log_step_info(logger, "GOV_PROMOTE", "Patch %s queued for verified publication (work_id=%s)", patch_id, work_id)
 
         from fastapi.responses import JSONResponse
         return JSONResponse(
@@ -1567,15 +1634,19 @@ async def promote_patch_direct(
     from app.graph.correction_patch_layer import PatchStatus
     if current_status == PatchStatus.APPROVED:
         if not await patch_layer.stage_patch(patch_id, receipt=receipt):
+            log_step_error(logger, "GOV_PROMOTE", "Could not stage patch %s", patch_id)
             raise HTTPException(status_code=500, detail=f"Failed to stage patch {patch_id}")
         current_status = PatchStatus.STAGED
     if current_status == PatchStatus.STAGED:
         if not await patch_layer.verify_patch(patch_id, receipt=receipt):
+            log_step_error(logger, "GOV_PROMOTE", "Could not verify patch %s", patch_id)
             raise HTTPException(status_code=500, detail=f"Failed to verify patch {patch_id}")
         current_status = PatchStatus.VERIFIED
     if current_status == PatchStatus.VERIFIED:
         if not await patch_layer.activate_patch(patch_id, receipt=receipt):
+            log_step_error(logger, "GOV_PROMOTE", "Could not activate patch %s", patch_id)
             raise HTTPException(status_code=500, detail=f"Failed to activate patch {patch_id}")
+    log_step_info(logger, "GOV_PROMOTE", "Patch %s is ACTIVE (receipt=%s)", patch_id, receipt["receipt_id"])
 
     # Sync promotion through in-process amc_repair RepairEngine
     try:
@@ -1596,8 +1667,9 @@ async def promote_patch_direct(
             )
             await re_engine.approve_correction(patch_id, actor=(patch.provenance or {}).get("approver_username") or current_user.username)
         await re_engine.promote_patch(patch_id, actor=current_user.username, receipt=receipt)
+        log_step_info(logger, "GOV_PROMOTE", "In-process repair engine recorded promotion of %s", patch_id)
     except Exception as re_exc:
-        logger.debug("In-process RepairEngine promote sync notice: %s", re_exc)
+        log_step_warning(logger, "GOV_PROMOTE", "In-process repair engine did not record promotion of %s: %s", patch_id, re_exc)
 
     # Sync promotion to repair microservice (port 8002)
     await _sync_promote_to_microservice(
@@ -1629,6 +1701,9 @@ async def promote_patch_direct(
                     if not prop.reviewed_by:
                         prop.reviewed_by = current_user.username
                         prop.reviewed_at = now_iso
+                    log_step_info(logger, "GOV_PROMOTE", "Repair proposal %s marked applied", prop.proposal_id)
+                else:
+                    log_step_info(logger, "GOV_PROMOTE", "No repair proposal linked to response %s", resp_id)
                 uer = db_sess.query(UnifiedEvaluationRecord).filter(UnifiedEvaluationRecord.response_id == resp_id).first()
                 if uer:
                     uer.lifecycle_status = "resolved"
@@ -1652,28 +1727,20 @@ async def promote_patch_direct(
                 )
                 get_feedback_cache().invalidate_issue(resolved_issue_id)
                 get_issue_matcher().sync_open_issues(db_sess)
+                log_step_info(logger, "GOV_PROMOTE", "Feedback issue %s marked RESOLVED by patch %s", resolved_issue_id, patch_id)
+            else:
+                log_step_info(logger, "GOV_PROMOTE", "No feedback issue linked to patch %s (feedback_id=%s, response_id=%s)",
+                              patch_id, fb_id, resp_id)
             db_sess.commit()
     except Exception as db_exc:
-        logger.warning("Post-promotion DB/issue sync notice for %s: %s", patch_id, db_exc)
+        log_step_error(logger, "GOV_PROMOTE", "Patch %s is ACTIVE but the proposal/issue records were not updated: %s",
+                       patch_id, db_exc, exc_info=True)
 
     # Clear all retrieval/feedback caches so the very next query uses the ACTIVE patch
-    try:
-        from app.retrieval.cache import get_semantic_cache
-        get_semantic_cache().clear()
-    except Exception:
-        pass
-    try:
-        from app.engine.intent_cache import clear_cache as clear_intent_aware_cache
-        clear_intent_aware_cache()
-    except Exception:
-        pass
-    try:
-        from app.feedback.intent_matcher import clear_pending_feedback_cache
-        clear_pending_feedback_cache(suppress_prior_feedbacks=False)
-    except Exception:
-        pass
+    _clear_serving_caches(patch_id, "GOV_PROMOTE")
 
     log_governance_audit("PROMOTE_ACTIVE", patch_id, current_user.username, receipt)
+    log_step_info(logger, "GOV_PROMOTE", "Promotion of %s complete; issue resolved=%s", patch_id, resolved_issue_id)
 
     return {
         "status": "active",

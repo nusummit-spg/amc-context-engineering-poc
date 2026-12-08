@@ -375,6 +375,8 @@ class RetrievalOrchestrator:
             return context_text, applied
 
         seen_ids: set[str] = set()
+        # Per-query trace: what each tier found and why candidates were not served (logged once below).
+        trace = {"service": 0, "engine": 0, "durable": 0, "not_active": 0, "low_confidence": 0, "revoked": 0}
 
         def _record_patch(pid: Optional[str], entity_id: str, attr: str, orig: Any, val: Any, conf: float, status: str) -> None:
             if pid and pid in seen_ids:
@@ -409,10 +411,14 @@ class RetrievalOrchestrator:
                 else:
                     patches = await fn(*call_args)
 
+                trace["service"] = len(patches or [])
                 for p in patches or []:
                     if p.get("status", "UNKNOWN") != "ACTIVE" or not p.get("approved", False):
+                        trace["not_active"] += 1
                         continue
                     conf = float(p.get("confidence", 1.0))
+                    if conf < 0.70:
+                        trace["low_confidence"] += 1
                     if conf >= 0.70:
                         orig = p.get("canonical_value") if p.get("canonical_value") is not None else p.get("original_value", "")
                         _record_patch(
@@ -441,15 +447,19 @@ class RetrievalOrchestrator:
                     patches = await repair_engine.patch_layer.get_patches_for_entity(entity_id, query_text=query)
                     all_patches.extend(patches)
 
+                trace["engine"] = len(all_patches)
                 for p in all_patches:
                     patch_status = p.status.value if hasattr(p.status, "value") else getattr(p, "status", "UNKNOWN")
                     if patch_status != "ACTIVE" or not getattr(p, "approved", False):
+                        trace["not_active"] += 1
                         continue
+                    if p.confidence < 0.70:
+                        trace["low_confidence"] += 1
                     if p.confidence >= 0.70:
                         orig = p.canonical_value if p.canonical_value is not None else p.original_value
                         _record_patch(p.patch_id, p.entity_id, p.attribute, orig, p.corrected_value, p.confidence, patch_status)
             except Exception as exc:
-                log_step_debug(logger, "REPAIR_LOCAL_NOTICE", "Local repair engine patch notice: %s, falling back to shadow graph", exc)
+                log_step_warning(logger, "REPAIR_LOCAL_NOTICE", "In-process repair engine patch lookup failed, using the durable patch store: %s", exc)
 
         # 3. Durable DB-backed CorrectionPatchLayer merge (survives container restarts & multi-worker AWS deploys)
         try:
@@ -465,16 +475,33 @@ class RetrievalOrchestrator:
                         durable = patch_layer.get_patch_by_id(pid)
                         if durable is not None and not is_serving_eligible(durable, tenant="default"):
                             seen_ids.discard(pid)
+                            trace["revoked"] += 1
+                            log_step_info(logger, "PATCH_LOOKUP", "Dropped patch %s: no longer serving-eligible in the durable store (status=%s)",
+                                          pid, getattr(durable.status, "value", durable.status))
                             continue
                     kept.append(item)
                 applied = kept
 
-            for p in patch_layer.get_patches_for_query(entity_ids=entity_ids, query_text=query):
+            durable_candidates = patch_layer.get_patches_for_query(entity_ids=entity_ids, query_text=query)
+            trace["durable"] = len(durable_candidates)
+            for p in durable_candidates:
+                if not is_serving_eligible(p, tenant="default"):
+                    trace["not_active"] += 1
+                elif float(getattr(p, "confidence", 1.0) or 0.0) < 0.70:
+                    trace["low_confidence"] += 1
                 if is_serving_eligible(p, tenant="default") and float(getattr(p, "confidence", 1.0) or 0.0) >= 0.70:
                     p_status = p.status.value if hasattr(p.status, "value") else str(p.status)
                     _record_patch(p.patch_id, p.entity_id, p.attribute, p.canonical_value, p.corrected_value, p.confidence, p_status)
         except Exception as patch_exc:
-            log_step_debug(logger, "CORRECTION_PATCH_NOTICE", "Correction patch layer notice: %s", patch_exc)
+            log_step_warning(logger, "CORRECTION_PATCH_NOTICE", "Durable patch store lookup failed: %s", patch_exc)
+
+        log_step_info(
+            logger, "PATCH_LOOKUP",
+            "Patch lookup for entities=%s: candidates service=%d engine=%d durable=%d; skipped not_active=%d "
+            "low_confidence=%d revoked=%d; applying %d",
+            list(entity_ids or [])[:8], trace["service"], trace["engine"], trace["durable"], trace["not_active"],
+            trace["low_confidence"], trace["revoked"], len(applied),
+        )
 
         if applied:
             banners = "".join(

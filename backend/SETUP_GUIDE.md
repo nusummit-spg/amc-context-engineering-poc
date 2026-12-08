@@ -885,22 +885,48 @@ When modifying database schema:
 
 ### Logging
 
+All logs go to **`backend/logs/`**, whatever folder the server is started from. Set `AMC_LOG_DIR` to use
+another folder (a relative value is taken relative to `backend/`). The location is decided in one place,
+`app/core/log_paths.py`.
+
+| File | Written by |
+|---|---|
+| `app.log`, `app.jsonl` | The backend (everything, including the lines below) |
+| `repair_engine.log`, `repair_engine.jsonl` | The `amc-repair-engine` package (`REPAIR_LOG_DIR` is set to the same folder) |
+| `feedback_loop.log`, `feedback_loop.jsonl` | The `amc-feedback-loop` package (`FEEDBACK_LOG_DIR` is set to the same folder) |
+| `governance_audit.jsonl` | Approve, reject and promote audit trail |
+| `query_execution_audit_<time>.jsonl` | One record per answered query |
+
 Access logs:
 
 **Windows:**
 ```powershell
-Get-Content logs\app.log -Tail 50 -Wait
+Get-Content backend\logs\app.log -Tail 50 -Wait
 ```
 
 **Linux:**
 ```bash
-tail -f logs/app.log
+tail -f backend/logs/app.log
 ```
 
 Configure log level in `.env`:
 ```env
 LOG_LEVEL=DEBUG  # DEBUG, INFO, WARNING, ERROR
 ```
+
+**Following one repair.** Every line carries `[STEP: …]` and the request id (`rid=`). Search `app.log` for these
+step names, in order:
+
+| Stage | Step names |
+|---|---|
+| Feedback evaluated | `FEEDBACK_LOOP_START`, `UNIFIED_RECORD_CREATED`, `REPAIR_FLAGGED` |
+| Patch created | `REPAIR_TRIGGER`, `REPAIR_SYNTHESIS`, `REPAIR_PROVENANCE`, `PATCH_CREATED`, `PATCH_PERSISTED`, `PROPOSAL_CREATED` |
+| Approved | `GOV_APPROVE`, `GOV_AUTO_APPROVE`, `GOV_BATCH`, `GOV_MS_APPROVE_SYNC` |
+| Promoted (made live) | `GOV_PROMOTE`, `ENGINE_PROMOTE`, `GOV_MS_PROMOTE_SYNC`, `PATCH_TRANSITION`, `PATCH_PERSISTED` |
+| Rejected | `GOV_REJECT` |
+| Served in an answer | `FAST_PATH_PATCH_LOOKUP`, `PATCH_LOOKUP` (per query: candidates per store and why any were skipped), `REPAIR_PATCH_APPLIED` |
+
+A failed step logs at WARNING or ERROR with the reason. Nothing on the repair path fails silently.
 
 ---
 

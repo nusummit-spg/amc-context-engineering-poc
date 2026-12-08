@@ -1919,8 +1919,8 @@ class FastPathInterceptor:
             try:
                 from app.graph.correction_patch_layer import get_correction_patch_layer
                 layer = get_correction_patch_layer()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("FAST_PATH_PATCH_LOOKUP: patch store unavailable: %s", exc)
 
         if layer:
             try:
@@ -1949,9 +1949,14 @@ class FastPathInterceptor:
                             "can_serve": is_serving_eligible(p, tenant="default"),
                         })
                 if any(r.get("can_serve") for r in res):
+                    logger.info("FAST_PATH_PATCH_LOOKUP: patch store has %d patch(es) for %s, %d serving-eligible",
+                                len(res), entity_ids, sum(1 for r in res if r.get("can_serve")))
                     return res
+                if res:
+                    logger.info("FAST_PATH_PATCH_LOOKUP: %d patch(es) for %s but none serving-eligible (statuses=%s)",
+                                len(res), entity_ids, sorted({r.get("status") for r in res}))
             except Exception as exc:
-                logger.debug("Local patch lookup notice: %s", exc)
+                logger.warning("FAST_PATH_PATCH_LOOKUP: patch store lookup failed for %s: %s", entity_ids, exc)
 
         # Fallback to repair engine adapter if available
         try:
@@ -1977,15 +1982,16 @@ class FastPathInterceptor:
                         "can_serve": p.can_serve() if callable(getattr(p, "can_serve", None)) else False,
                     })
             if any(r.get("can_serve") for r in res):
+                logger.info("FAST_PATH_PATCH_LOOKUP: in-process repair engine served %d patch(es) for %s", len(res), entity_ids)
                 return res
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("FAST_PATH_PATCH_LOOKUP: in-process repair engine lookup failed for %s: %s", entity_ids, exc)
 
         if self._repair_client:
             try:
                 return await self._repair_client.get_patches_for_entities(entity_ids)
             except Exception as exc:
-                logger.debug("FastPath remote patch lookup notice: %s", exc)
+                logger.warning("FAST_PATH_PATCH_LOOKUP: repair service lookup failed for %s: %s", entity_ids, exc)
         return []
 
     def _build_direct_response(

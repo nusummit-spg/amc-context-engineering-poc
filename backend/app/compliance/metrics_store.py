@@ -66,8 +66,10 @@ class MetricsStore:
         """
         self._lock = threading.RLock()
         self._last_audit_hash: str = "GENESIS_HASH_00000000000000000000000000000000"
-        self._audit_log_file = Path("backend/logs/audit_trail.jsonl")
-        self._audit_log_immutable_file = Path("backend/logs/audit_trail_immutable.jsonl")
+        # Was Path("backend/logs/..."), relative to the CWD: started from backend/ it wrote backend/backend/logs.
+        from app.core.log_paths import log_dir
+        self._audit_log_file = log_dir() / "audit_trail.jsonl"
+        self._audit_log_immutable_file = log_dir() / "audit_trail_immutable.jsonl"
         try:
             self._audit_log_file.parent.mkdir(parents=True, exist_ok=True)
         except Exception:
