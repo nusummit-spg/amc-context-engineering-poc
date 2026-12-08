@@ -357,12 +357,34 @@ async def test_feedback_repair_integration_skips_synthetic_triage_claims(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_governance_scheduler_auto_approves_only_above_95_and_safe():
-    """GovernanceBatchScheduler auto-approves >0.95 safe proposals and keeps <=0.95 or unsafe Cypher pending."""
+async def test_governance_scheduler_auto_approves_only_above_98_and_safe():
+    """GovernanceBatchScheduler auto-approves a >0.98 safe proposal whose linked patch passed independent validation,
+    and keeps <=0.98 or unsafe-Cypher proposals pending (Phase 1 safeguards: no unvalidated auto-approval)."""
     from app.services.governance_scheduler import GovernanceBatchScheduler
+
+    # Every proposal gets a linked, approved, independently validated patch, so each one is kept pending only by its
+    # own reason (confidence not above 0.98, or unsafe Cypher), never by missing validation.
+    patch_layer = get_correction_patch_layer()
+    for ref in ("resp_ok", "resp_eq", "resp_unsafe"):
+        created = patch_layer.add_correction(
+            entity_id="INF846K01DP5",
+            attribute=f"ter_{ref}",
+            canonical_value="0.80",
+            corrected_value="0.82",
+            confidence=0.99,
+            provenance={
+                "response_id": ref,
+                "proposer_username": "analyst",
+                "feedback_validated_by": "validator",
+                "feedback_validation_status": "VALIDATED",
+                "confidence_audit": {"confidence_reliable": True},
+            },
+        )
+        await patch_layer.transition_patch(created["patch_id"], PatchStatus.APPROVED, actor="reviewer")
 
     p_ok = SimpleNamespace(
         proposal_id="prop_ok",
+        unified_record_ref="resp_ok",
         proposal_type="graph",
         confidence=0.99,
         corrected_value="0.82",
@@ -374,6 +396,7 @@ async def test_governance_scheduler_auto_approves_only_above_95_and_safe():
     )
     p_eq = SimpleNamespace(
         proposal_id="prop_eq",
+        unified_record_ref="resp_eq",
         proposal_type="graph",
         confidence=0.98,
         corrected_value="0.82",
@@ -385,6 +408,7 @@ async def test_governance_scheduler_auto_approves_only_above_95_and_safe():
     )
     p_unsafe = SimpleNamespace(
         proposal_id="prop_unsafe",
+        unified_record_ref="resp_unsafe",
         proposal_type="graph",
         confidence=0.99,
         corrected_value="0.82",
@@ -446,7 +470,7 @@ async def test_pre_registered_local_patch_syncs_and_auto_approves_without_404(mo
 
     monkeypatch.setenv("AMC_VERIFIED_SERVING_MODE", "off")
     isolated_engine = RepairEngine(
-        config=RepairConfig(auto_approve_enabled=True, auto_approve_confidence=0.95),
+        config=RepairConfig(auto_approve_enabled=True, auto_approve_confidence=0.98),
         cache_adapter=MemoryCacheAdapter(),
         graph_adapter=MemoryGraphAdapter(),
     )
@@ -561,7 +585,7 @@ async def test_apply_auto_approval_recovers_from_microservice_404_and_re_registe
 
     monkeypatch.setenv("AMC_VERIFIED_SERVING_MODE", "off")
     isolated_engine = RepairEngine(
-        config=RepairConfig(auto_approve_enabled=True, auto_approve_confidence=0.95),
+        config=RepairConfig(auto_approve_enabled=True, auto_approve_confidence=0.98),
         cache_adapter=MemoryCacheAdapter(),
         graph_adapter=MemoryGraphAdapter(),
     )
