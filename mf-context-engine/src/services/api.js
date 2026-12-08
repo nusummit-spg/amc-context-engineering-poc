@@ -1134,7 +1134,7 @@ export async function batchApproveCorrections(patchIds, action, comment = "") {
   });
 }
 
-export async function runGovernanceBatch(autoApproveThreshold = 0.95, maxRiskLevel = "LOW", dryRun = false) {
+export async function runGovernanceBatch(autoApproveThreshold = 0.98, maxRiskLevel = "LOW", dryRun = false) {
   return await request("/governance/run-batch", {
     method: "POST",
     body: JSON.stringify({

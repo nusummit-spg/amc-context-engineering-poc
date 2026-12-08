@@ -464,10 +464,13 @@ class FastPathInterceptor:
             return await self._intercept_aggregation_query(query, corpus_version, metrics, t_start)
 
         # Resolve candidate entity names for single-entity attribute queries
-        entity_candidates = list(entities or [])
+        entity_candidates = [
+            e for e in (entities or [])
+            if e and not str(e).lower().startswith("mutual_fund_data_chunk_")
+        ]
         extracted_candidates = self._extract_entity_candidates(query)
         for cand in extracted_candidates:
-            if cand not in entity_candidates:
+            if cand and cand not in entity_candidates and not str(cand).lower().startswith("mutual_fund_data_chunk_"):
                 entity_candidates.append(cand)
 
         if not entity_candidates:
@@ -475,7 +478,7 @@ class FastPathInterceptor:
             return None
 
         # Fetch active patches for candidate entities
-        patches = await self._fetch_active_patches(entity_candidates)
+        patches = await self._fetch_active_patches(entity_candidates, query_text=query)
         if not patches:
             metrics.record_fast_path_miss()  # GAP 2: Metrics
             return None
@@ -485,7 +488,14 @@ class FastPathInterceptor:
         for p in patches:
             p_attr = (p.get("attribute") or "").upper().strip()
             p_conf = float(p.get("confidence", 1.0))
-            if self._is_serving_eligible_patch(p) and p_conf >= 0.85 and p_attr == target_attr:
+            p_val = str(p.get("corrected_value") or "").strip()
+            if (
+                self._is_serving_eligible_patch(p)
+                and p_conf >= 0.85
+                and p_attr == target_attr
+                and p_val
+                and not p_val.startswith(("Flagged ", "Pending repair"))
+            ):
                 matched_patch = p
                 break
 
@@ -1893,11 +1903,12 @@ class FastPathInterceptor:
             logger.error("Exact NAV fast-path failed: %s", e, exc_info=True)
             return None
 
-    async def _fetch_active_patches(self, entity_ids: List[str]) -> List[Dict[str, Any]]:
+    async def _fetch_active_patches(self, entity_ids: List[str], query_text: Optional[str] = None) -> List[Dict[str, Any]]:
         """Fetch patches from repair engine client or local fallback.
 
         Args:
             entity_ids (List[str]): Collection or list of entity ids.
+            query_text (Optional[str]): Optional user query text.
 
         Returns:
             List[Dict[str, Any]]: List of resulting items or records.
@@ -1917,7 +1928,7 @@ class FastPathInterceptor:
                 res = []
                 seen_ids = set()
                 for eid in entity_ids:
-                    pts = layer.get_patches_for_entity(eid)
+                    pts = layer.get_patches_for_entity(eid, query_text=query_text)
                     for p in pts:
                         if p.patch_id in seen_ids:
                             continue
@@ -1948,7 +1959,7 @@ class FastPathInterceptor:
             engine = get_repair_engine()
             res = []
             for eid in entity_ids:
-                pts = await engine.patch_layer.get_patches_for_entity(eid)
+                pts = await engine.patch_layer.get_patches_for_entity(eid, query_text=query_text)
                 for p in pts:
                     p_status = p.status.value if hasattr(p.status, "value") else str(getattr(p, "status", "PENDING"))
                     res.append({

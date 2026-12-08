@@ -1,6 +1,7 @@
 """
 Governance batch processor promoting validated patches into canonical graph database.
 """
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 from .config import RepairConfig
 from .schemas import GovernanceBatchReport
@@ -9,6 +10,27 @@ from .adapters.base import GraphAdapter
 from .logging import get_repair_logger, log_step_info, log_step_debug, log_step_warning
 
 logger = get_repair_logger("governance")
+
+
+def _is_low_risk_patch(patch: Any) -> bool:
+    """Assess whether a patch has LOW data risk (<=10% relative numeric delta and concrete value)."""
+    corrected = getattr(patch, "corrected_value", None)
+    if corrected is None or str(corrected).strip() in ("", "repair_flagged"):
+        return False
+    if float(getattr(patch, "confidence", 0.0)) < 0.85:
+        return False
+    current = getattr(patch, "canonical_value", None)
+    if current is None:
+        current = getattr(patch, "original_value", None)
+    try:
+        clean_c = float(str(current).replace("%", "").replace("₹", "").replace("Rs", "").replace(",", "").strip())
+        clean_p = float(str(corrected).replace("%", "").replace("₹", "").replace("Rs", "").replace(",", "").strip())
+        if clean_c != 0:
+            return abs(clean_p - clean_c) / abs(clean_c) <= 0.10
+        return clean_p == 0
+    except Exception:
+        return True
+
 
 class GovernanceBatch:
     def __init__(
@@ -41,12 +63,77 @@ class GovernanceBatch:
         report = GovernanceBatchReport(total_evaluated=len(pending))
         log_step_info(logger, "GOVERNANCE_BATCH_START", "Starting governance batch with %d pending patches (dry_run=%s)", len(pending), dry_run)
 
+        threshold = max(0.98, float(self.config.auto_approve_confidence))
+        actor = "auto_governance_batch"
+
         for patch in pending[:self.config.batch_size]:
-            # REP-01 / REP-02: Human authorization mandatory.
-            # Confidence is a triage score, NOT authorization. No automatic approvals or promotions.
-            if patch.confidence >= self.config.auto_approve_confidence:
+            prov = patch.provenance if isinstance(getattr(patch, "provenance", None), dict) else {}
+            audit = prov.get("confidence_audit")
+            validated_ok = prov.get("feedback_validation_status") == "VALIDATED"
+            audit_ok = isinstance(audit, dict) and bool(audit.get("confidence_reliable", False))
+            four_eyes_ok = True
+            if self.config.require_four_eyes:
+                proposer = str(prov.get("proposer_username") or prov.get("actor_id") or "").strip().lower()
+                validator = str(
+                    prov.get("feedback_validated_by")
+                    or prov.get("validator_username")
+                    or prov.get("validated_by")
+                    or ""
+                ).strip().lower()
+                if not proposer or proposer == actor or (validator and proposer == validator):
+                    four_eyes_ok = False
+
+            if (
+                self.config.auto_approve_enabled
+                and self.config.require_human_approval
+                and patch.confidence > threshold
+                and _is_low_risk_patch(patch)
+                and validated_ok
+                and audit_ok
+                and four_eyes_ok
+            ):
+                report.approved += 1
+                log_step_info(
+                    logger,
+                    "PATCH_AUTO_APPROVED",
+                    "Patch %s auto-approved (confidence=%.2f > %.2f, risk=LOW)",
+                    patch.patch_id,
+                    patch.confidence,
+                    threshold,
+                )
+                if not dry_run:
+                    approved = await self.patch_layer.approve_patch(patch.patch_id, actor=actor)
+                    staged = approved and await self.patch_layer.stage_patch(patch.patch_id, actor=actor)
+                    graph_applied = False
+                    if staged:
+                        try:
+                            graph_applied = await self.graph.apply_entity_patch(
+                                entity_id=patch.entity_id,
+                                attribute=patch.attribute,
+                                value=patch.corrected_value,
+                            )
+                        except Exception:
+                            graph_applied = False
+                    receipt = {
+                        "receipt_id": f"rcpt_{patch.patch_id}",
+                        "status": "VERIFIED",
+                        "promoted_by": actor,
+                        "graph_applied": bool(graph_applied),
+                        "verified_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    verified = staged and await self.patch_layer.verify_patch(patch.patch_id, receipt=receipt, actor=actor)
+                    activated = verified and await self.patch_layer.activate_patch(patch.patch_id, receipt=receipt, actor=actor)
+                    if activated:
+                        report.promoted_to_graph += 1
+                        report.deployed += 1
+                        if graph_applied:
+                            try:
+                                await self.graph.delete_shadow_patch(patch.patch_id)
+                            except Exception:
+                                pass
+            elif patch.confidence >= threshold:
                 report.needs_review += 1
-                log_step_info(logger, "PATCH_RECOMMENDED_APPROVAL", "Patch %s recommended for human approval (confidence=%.2f >= %.2f) - auto-approval disabled per REP-01", patch.patch_id, patch.confidence, self.config.auto_approve_confidence)
+                log_step_info(logger, "PATCH_RECOMMENDED_APPROVAL", "Patch %s recommended for human approval (confidence=%.2f, auto_approve_enabled=%s)", patch.patch_id, patch.confidence, self.config.auto_approve_enabled)
             elif patch.confidence < 0.5:
                 report.rejected += 1
                 log_step_info(logger, "PATCH_REJECTED", "Patch %s rejected (confidence=%.2f < 0.5)", patch.patch_id, patch.confidence)

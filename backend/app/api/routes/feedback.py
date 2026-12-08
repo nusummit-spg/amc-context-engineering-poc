@@ -552,6 +552,52 @@ def list_feedback_issues(
 
 
 
+import re
+
+_NEGATIVE_OR_CORRECTION_RE = re.compile(
+    r"\b(?:wrong|incorrect|not\s+right|mistake|error|inaccurate|fix|correct\w*|actual|instead|should\s+be|real\s+value|outdated|stale|missing|bad|hallucinat\w*|false|inconsistent|mismatch)\b",
+    re.IGNORECASE,
+)
+_POSITIVE_PRAISE_RE = re.compile(
+    r"\b(?:accurate|helpful|good|great|thanks|thank\s+you|awesome|excellent|clear|nice|well\s+done|spot\s+on|useful|satisfied|works\s+well)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_positive_feedback_text(text: str) -> bool:
+    """Return True when free-text feedback expresses satisfaction without any correction or failure signal."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if _NEGATIVE_OR_CORRECTION_RE.search(clean):
+        return False
+    return bool(_POSITIVE_PRAISE_RE.search(clean))
+
+
+def _filter_clean_entity_aliases(aliases: List[Any], primary_id: str = "", primary_name: str = "") -> List[str]:
+    """Filter overly broad words and CSV/chunk filenames out of patch aliases."""
+    _bad_single = {
+        "the", "a", "an", "of", "and", "in", "on", "for", "to", "fund", "scheme", "plan",
+        "growth", "direct", "regular", "option", "icici", "hdfc", "kotak", "sbi", "axis",
+        "uti", "tata", "nippon", "dsp", "absl", "mirae", "amc", "mutual", "mid cap fund",
+        "large cap fund", "small cap fund", "growth plan", "direct plan", "regular plan",
+    }
+    raw = [primary_id, primary_name, *(aliases or [])]
+    out: List[str] = []
+    for item in raw:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith("mutual_fund_data_chunk_") or low.endswith((".csv", ".txt", ".pdf")):
+            continue
+        if low in _bad_single and low not in (primary_id.lower(), primary_name.lower()):
+            continue
+        if s not in out:
+            out.append(s)
+    return out
+
+
 @router.post("", response_model=FeedbackOut, status_code=status.HTTP_201_CREATED)
 def submit_feedback(
     payload: FeedbackIn,
@@ -571,8 +617,16 @@ def submit_feedback(
             detail="Submit at least one category or a comment.",
         )
 
-    # Resolve actor from authenticated session if not explicitly in payload
-    effective_actor_id = payload.actor_id or current_user.username
+    is_positive_feedback = (not payload.selected_categories) and _is_positive_feedback_text(feedback_text_clean)
+
+    # Always bind actor identity to the verified JWT principal; never trust client-supplied actor_id.
+    effective_actor_id = current_user.username
+    effective_user_id = getattr(current_user, "user_id", None) or current_user.username
+    if payload.actor_id and payload.actor_id.strip() != current_user.username:
+        logger.warning(
+            "SPOOFED_ACTOR_ID_IGNORED: authenticated_user=%s attempted actor_id override",
+            current_user.username,
+        )
 
     # Cancel active timer if one is running for this query/session
     try:
@@ -607,7 +661,7 @@ def submit_feedback(
         was_matched = False
         match_type = None
 
-        if effective_query_for_issue:
+        if effective_query_for_issue and not is_positive_feedback:
             try:
                 issue, m_type, matched = issue_matcher.find_or_create(
                     query=effective_query_for_issue,
@@ -747,7 +801,7 @@ def submit_feedback(
         result["signal_quality_score"] = quality_eval.signal_quality_score
 
         # Track 8 + Track 6: Extract structured claims and register shadow patch
-        if feedback_text_clean:
+        if feedback_text_clean and not is_positive_feedback:
             try:
                 from app.feedback import get_ner_pipeline
                 from app.graph.correction_patch_layer import get_correction_patch_layer
@@ -759,6 +813,7 @@ def submit_feedback(
                 if claim and (claim.resolved_entity_id or claim.entity_candidates) and claim.attribute and claim.asserted_value:
                     target_eid = claim.resolved_entity_id or claim.entity_candidates[0]
                     target_ename = claim.resolved_entity_name or (claim.entity_candidates[0] if claim.entity_candidates else target_eid)
+                    clean_aliases = _filter_clean_entity_aliases(claim.entity_candidates or [], target_eid, target_ename)
                     patch_layer = get_correction_patch_layer()
                     patch_layer.add_correction(
                         entity_id=target_eid,
@@ -771,19 +826,27 @@ def submit_feedback(
                             "response_id": payload.response_id,
                             "actor_id": effective_actor_id,
                             "proposer_username": effective_actor_id,
-                            "proposer_id": effective_actor_id,
+                            "proposer_id": effective_user_id,
                             "entity_name": target_ename,
+                            "entity_aliases": clean_aliases,
                             "query_text": payload.query_text or effective_query_for_issue,
-                            "source": "User Feedback Submission"
+                            "source": "User Feedback Submission",
+                            "feedback_validation_status": "PENDING_VALIDATION",
                         },
                         approved=False
                     )
-                    logger.info("Auto-registered correction patch for %s.%s = %s",
-                                target_eid, claim.attribute, claim.asserted_value)
+                    logger.info(
+                        "Auto-registered correction patch for entity=%s, attr=%s, feedback_id=%s",
+                        target_eid,
+                        claim.attribute,
+                        feedback_id,
+                    )
             except Exception as claim_exc:
                 logger.debug("Structured claim extraction notice: %s", claim_exc)
 
-        # Trigger human-feedback-loop in background
+        # Trigger human-feedback-loop in background (skip repair for positive feedback)
+        if is_positive_feedback:
+            result["is_positive"] = True
         try:
             from app.services.feedback import trigger_feedback_loop
             background_tasks.add_task(
@@ -792,6 +855,7 @@ def submit_feedback(
                 session_id=payload.session_id,
                 response_id=payload.response_id,
                 source="active",
+                process_repair=not is_positive_feedback,
             )
         except Exception as fb_loop_exc:
             logger.warning("Could not queue feedback loop task: %s", fb_loop_exc)
@@ -828,6 +892,9 @@ def get_feedback(
     db = SessionLocal()
     try:
         query = db.query(ResponseFeedback)
+        user_role = resolve_user_role(current_user)
+        if user_role not in (Role.ADMIN, Role.COMPLIANCE_OFFICER):
+            query = query.filter(ResponseFeedback.actor_id == current_user.username)
         
         if response_id:
             query = query.filter(ResponseFeedback.response_id == response_id)
@@ -1122,11 +1189,16 @@ async def run_follow_up_detection_logic(
                                 "source": "passive_followup_detection",
                                 "feedback_id": feedback_id,
                                 "session_id": session_id,
+                                "feedback_validation_status": "PENDING_VALIDATION",
                             },
                             approved=False,
                         )
-                        logger.info("Auto-registered passive patch %s for %s.%s = %s",
-                                    patch_id, target_entity_id, claim.attribute, claim.asserted_value)
+                        logger.info(
+                            "Auto-registered passive patch %s for entity=%s, attr=%s",
+                            patch_id,
+                            target_entity_id,
+                            claim.attribute,
+                        )
                     except Exception as patch_exc:
                         logger.warning("Could not auto-register passive patch: %s", patch_exc)
 

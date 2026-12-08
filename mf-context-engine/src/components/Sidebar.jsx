@@ -91,8 +91,8 @@ export default function Sidebar() {
   const workspaceTabs = WORKSPACE_TABS.filter((t) => {
     if (pilot) return t.key === "chat";
     if (!t.permKey) return true;
-    const fallback = t.key === "admin" ? false : true;
-    return perms[t.permKey] ?? fallback;
+    if (t.key === "admin") return canAdmin;
+    return perms[t.permKey] ?? true;
   });
 
   const isFeedbackTriageActive = activePage === "feedback_triage" || activePage === "admin_feedback_issues";
@@ -330,7 +330,7 @@ export default function Sidebar() {
         </button>
         {(isComplianceOpen || !isSidebarOpen) && (
           <nav className="cg-nav-list" aria-label="Compliance Modules Navigation">
-            {PAGES.map((p) => {
+            {PAGES.filter((p) => canAdmin || p.id !== "06_Governance").map((p) => {
               const isActive = activePage === p.id;
               const Icon = p.Icon;
               return (

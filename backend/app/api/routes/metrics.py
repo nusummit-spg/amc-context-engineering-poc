@@ -11,8 +11,11 @@ from typing import Optional
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
+from app.api.deps import CurrentUser
+from app.compliance.security import require_jwt_roles
 from app.core.metrics import get_metrics_store, load_persisted_metrics
 from app.core.errors import get_error_tracker
+from app.models.compliance_models import Role
 from app.services.circuit_breaker import get_all_circuit_breakers
 
 router = APIRouter(prefix="/metrics", tags=["monitoring"])
@@ -79,12 +82,9 @@ async def get_recent(count: int = 100):
 
 
 @router.post("/reset")
-async def reset_metrics():
-    """Clears collected in-memory metrics (useful between benchmark phases).
-
-    Returns:
-        Result of the operation.
-    """
+async def reset_metrics(current_user: CurrentUser):
+    """Clears collected in-memory metrics (requires admin or compliance_officer role)."""
+    require_jwt_roles(current_user, [Role.ADMIN, Role.COMPLIANCE_OFFICER])
     store = get_metrics_store()
     store.clear()
     err_tracker = get_error_tracker()
@@ -156,6 +156,49 @@ async def get_prometheus_metrics():
         for name, cb in breakers.items():
             metrics_data = cb.get_metrics()
             lines.append(f'amc_circuit_breaker_failures_total{{service="{name}"}} {metrics_data["failed_calls"]}')
+
+    try:
+        from app.validation.metrics import get_validation_metrics
+
+        val_snap = get_validation_metrics().snapshot()
+        lines.extend([
+            "# HELP amc_validation_total Total feedback validation evaluations",
+            "# TYPE amc_validation_total counter",
+            f"amc_validation_total {val_snap.get('total_validations', 0)}",
+            "# HELP amc_validation_failed_total Failed feedback validation checks",
+            "# TYPE amc_validation_failed_total counter",
+            f"amc_validation_failed_total {val_snap.get('failed_validations', 0)}",
+            "# HELP amc_four_eyes_violation_total Attempted self-approvals blocked by four-eyes policy",
+            "# TYPE amc_four_eyes_violation_total counter",
+            f"amc_four_eyes_violation_total {val_snap.get('four_eyes_violation_total', 0)}",
+            "# HELP amc_four_eyes_proposer_unknown_total Auto-approval checks missing proposer identity",
+            "# TYPE amc_four_eyes_proposer_unknown_total counter",
+            f"amc_four_eyes_proposer_unknown_total {val_snap.get('four_eyes_proposer_unknown_total', 0)}",
+        ])
+        conf_audits = val_snap.get("confidence_audits") or {}
+        lines.append("# HELP amc_confidence_audit_total Confidence score audits performed")
+        lines.append("# TYPE amc_confidence_audit_total counter")
+        for lbl in ("true", "false"):
+            lines.append(f'amc_confidence_audit_total{{reliable="{lbl}"}} {conf_audits.get(lbl, 0)}')
+
+        unrel_reasons = val_snap.get("confidence_unreliable_reasons") or {}
+        if unrel_reasons:
+            lines.append("# HELP amc_confidence_unreliable_total Unreliable confidence audit findings by reason")
+            lines.append("# TYPE amc_confidence_unreliable_total counter")
+            for reason, count in unrel_reasons.items():
+                safe_r = str(reason).replace('"', "'")
+                lines.append(f'amc_confidence_unreliable_total{{reason="{safe_r}"}} {count}')
+
+        blocked_reasons = val_snap.get("auto_approval_blocked_reasons") or {}
+        if blocked_reasons:
+            lines.append("# HELP amc_auto_approval_blocked_total Auto-approvals blocked by governance gate reason")
+            lines.append("# TYPE amc_auto_approval_blocked_total counter")
+            for reason, count in blocked_reasons.items():
+                safe_r = str(reason).replace('"', "'")
+                lines.append(f'amc_auto_approval_blocked_total{{reason="{safe_r}"}} {count}')
+    except Exception:
+        pass
+
     return "\n".join(lines) + "\n"
 
 

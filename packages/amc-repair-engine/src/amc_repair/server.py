@@ -60,7 +60,10 @@ def get_repair_engine() -> RepairEngine:
             redis_port=int(os.getenv("REDIS_PORT", "6379")),
             enable_tier1_rules=True,
             governance_schedule=os.getenv("GOVERNANCE_SCHEDULE", "0 9 * * FRI"),
-            auto_approve_confidence=float(os.getenv("AUTO_APPROVE_THRESHOLD", "0.95"))
+            auto_approve_enabled=os.getenv("REPAIR_AUTO_APPROVE_ENABLED", os.getenv("AUTO_APPROVE_ENABLED", "true")).lower() in ("1", "true", "yes"),
+            auto_approve_confidence=float(os.getenv("REPAIR_CONFIDENCE_THRESHOLD", os.getenv("AUTO_APPROVE_THRESHOLD", "0.98"))),
+            require_human_approval=os.getenv("REPAIR_REQUIRE_HUMAN_APPROVAL", "true").lower() in ("1", "true", "yes"),
+            require_four_eyes=os.getenv("REPAIR_REQUIRE_FOUR_EYES", "true").lower() in ("1", "true", "yes"),
         )
         
         # Cache adapter
@@ -124,6 +127,11 @@ class RejectPatchRequest(BaseModel):
 
 class GovernanceBatchRequest(BaseModel):
     auto_approve_threshold: Optional[float] = None
+
+
+class ClearPatchesRequest(BaseModel):
+    patch_ids: Optional[List[str]] = None
+    username: Optional[str] = None
 
 
 # ── API Endpoints ─────────────────────────────────────────────
@@ -202,6 +210,21 @@ async def create_patch(
             provenance["proposer_username"] = user.username
         provenance["tenant_id"] = provenance.get("tenant_id") or user.tenant_id or "default"
         provenance["is_service"] = user.is_service
+
+        if request.patch_id:
+            existing = await engine.patch_layer.get_patch(request.patch_id)
+            if existing:
+                log_step_info(
+                    logger,
+                    "PATCH_CREATE_IDEMPOTENT",
+                    "Patch %s already exists; returning existing record",
+                    existing.patch_id,
+                )
+                return {
+                    "status": "exists",
+                    "patch_id": existing.patch_id,
+                    "proposer": (existing.provenance or {}).get("proposer_username") or user.username,
+                }
 
         patch_id = await engine.add_correction(
             entity_id=request.entity_id,
@@ -347,7 +370,8 @@ async def get_approved_patches(user: RepairUser = Depends(get_current_user)):
 
 @app.get("/api/patches/for-entities")
 async def get_patches_for_entities(
-    entity_ids: str,
+    entity_ids: str = "",
+    query: Optional[str] = None,
     user: RepairUser = Depends(get_current_user)
 ):
     """Get patches for specified entities (comma-separated IDs).
@@ -393,8 +417,8 @@ async def get_patches_for_entities(
         entity_id_list = [eid.strip() for eid in entity_ids.split(",") if eid.strip()]
         all_patches = []
         
-        for entity_id in entity_id_list:
-            patches = await engine.patch_layer.get_patches_for_entity(entity_id)
+        for entity_id in (entity_id_list or ([""] if query else [])):
+            patches = await engine.patch_layer.get_patches_for_entity(entity_id, query_text=query)
             all_patches.extend(patches)
         
         seen_ids = set()
@@ -1093,6 +1117,102 @@ async def promote_patch_to_graph(
             promoter.username,
             exc
         )
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/patches/clear")
+async def clear_patches(
+    request: Optional[ClearPatchesRequest] = None,
+    promoter: RepairUser = Depends(require_promoter),
+):
+    """Clear correction patches and shadow overlays from the Repair Engine.
+
+    Supports full clearing (default) or scoped clearing by `patch_ids` / `username`.
+    Requires Bearer JWT with `admin` role or `patch_promote` service scope.
+    """
+    try:
+        engine = get_repair_engine()
+        prefix = engine.patch_layer._prefix
+        keys = await engine.patch_layer.cache.get_keys_by_pattern(f"{prefix}*")
+
+        target_patch_ids = {p for p in (request.patch_ids or []) if p} if request else set()
+        target_username = (request.username or "").strip().lower() if request and request.username else ""
+
+        patches_cleared = 0
+        removed_ids: List[str] = []
+
+        if not target_patch_ids and not target_username:
+            patches_cleared = len(keys)
+            for k in keys:
+                data = await engine.patch_layer.cache.get(k)
+                if isinstance(data, dict) and data.get("patch_id"):
+                    removed_ids.append(data["patch_id"])
+            await engine.patch_layer.clear_all()
+        else:
+            for k in keys:
+                data = await engine.patch_layer.cache.get(k)
+                if not isinstance(data, dict):
+                    continue
+                pid = str(data.get("patch_id") or "")
+                prov = data.get("provenance") if isinstance(data.get("provenance"), dict) else {}
+                actors = {
+                    str(v).strip().lower()
+                    for v in (
+                        prov.get("proposer_username"),
+                        prov.get("actor_id"),
+                        prov.get("proposer_id"),
+                        prov.get("approver_username"),
+                        data.get("approved_by"),
+                    )
+                    if v
+                }
+                if (target_patch_ids and pid in target_patch_ids) or (target_username and target_username in actors):
+                    if await engine.patch_layer.cache.delete(k):
+                        patches_cleared += 1
+                        if pid:
+                            removed_ids.append(pid)
+
+        shadow_cleared = 0
+        try:
+            if not target_patch_ids and not target_username:
+                if hasattr(engine.graph, "_get_driver"):
+                    driver = engine.graph._get_driver()
+                    if driver is not None:
+                        with driver.session(database=getattr(engine.graph, "database", "neo4j")) as session:
+                            res = session.run("MATCH (p:ShadowPatch) DETACH DELETE p RETURN count(p) AS deleted")
+                            rec = res.single()
+                            shadow_cleared = int(rec["deleted"]) if rec else 0
+                elif hasattr(engine.graph, "shadow_patches") and isinstance(engine.graph.shadow_patches, dict):
+                    shadow_cleared = len(engine.graph.shadow_patches)
+                    engine.graph.shadow_patches.clear()
+            else:
+                for pid in removed_ids:
+                    if await engine.graph.delete_shadow_patch(pid):
+                        shadow_cleared += 1
+        except Exception as graph_exc:
+            log_step_debug(logger, "PATCH_CLEAR_SHADOW_NOTICE", "Shadow patch cleanup notice: %s", graph_exc)
+
+        log_step_info(
+            logger,
+            "PATCHES_CLEARED",
+            "Cleared %d patch(es) and %d shadow patch(es) by user=%s (username_filter=%s)",
+            patches_cleared,
+            shadow_cleared,
+            promoter.username,
+            target_username or "all",
+        )
+        return {
+            "status": "cleared",
+            "patches_cleared": patches_cleared,
+            "shadow_patches_cleared": shadow_cleared,
+            "removed_patch_ids": removed_ids,
+            "cleared_by": promoter.username,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log_step_error(logger, "PATCHES_CLEAR_ERROR", "Failed clearing patches: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
 
 

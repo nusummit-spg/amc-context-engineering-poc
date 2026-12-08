@@ -122,6 +122,15 @@ class CacheClearRequest(BaseModel):
     cache_types: List[str] = Field(default_factory=lambda: ["semantic", "query", "vector"])
 
 
+class RuntimeStateClearRequest(BaseModel):
+    """Request to flush in-memory runtime state after database cleanup."""
+    clear_feedback: bool = True
+    clear_repair_tasks: bool = True
+    clear_repair_patches: bool = True
+    clear_caches: bool = True
+    username: Optional[str] = None
+
+
 # ── Administrative Endpoints ────────────────────────────────────────────────
 
 @router.get("/users", response_model=List[UserPublic])
@@ -535,6 +544,169 @@ async def clear_cache(
         "failed": failed,
         "cleared_by": current_user.username,
         "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+
+
+@router.post("/runtime-state/clear")
+async def clear_runtime_state(
+    current_user: CurrentUser,
+    request: Optional[RuntimeStateClearRequest] = None,
+) -> dict:
+    """Clear in-memory caches, feedback matchers, repair tasks, and correction patch stores.
+
+    Synchronizes a running backend worker after external maintenance cleanup (e.g. clean_data_db.py).
+    Requires admin or compliance_officer role.
+    """
+    user_role = _normalize_role(current_user.role)
+    if user_role not in ["admin", "compliance_officer"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Runtime state clear requires admin or compliance_officer role",
+        )
+
+    req = request or RuntimeStateClearRequest()
+    target_user = req.username.strip() if req.username else None
+    cleared_layers: List[str] = []
+
+    if req.clear_feedback:
+        try:
+            from app.feedback.feedback_cache import get_feedback_cache
+            fb_cache = get_feedback_cache()
+            fb_cache.invalidate_all()
+            fb_cache.reset_metrics()
+            cleared_layers.append("feedback_status_cache")
+        except Exception as exc:
+            logger.debug("FeedbackStatusCache clear notice: %s", exc)
+
+        try:
+            from app.feedback import intent_matcher as im_mod
+            im_mod.clear_pending_feedback_cache(suppress_prior_feedbacks=True)
+            if hasattr(im_mod, "_embedding_cache"):
+                im_mod._embedding_cache.clear()
+            cleared_layers.append("feedback_intent_matcher")
+        except Exception as exc:
+            logger.debug("FeedbackIntentMatcher clear notice: %s", exc)
+
+        try:
+            from app.feedback.issue_matcher import get_issue_matcher
+            matcher = get_issue_matcher()
+            with SessionLocal() as db:
+                matcher.sync_open_issues(db)
+            matcher._embedding_cache.clear()
+            cleared_layers.append("issue_matcher_faiss")
+        except Exception as exc:
+            logger.debug("IssueMatcher sync notice: %s", exc)
+
+        try:
+            from app.feedback.feedback_timer import get_feedback_timer_manager
+            timer_mgr = get_feedback_timer_manager()
+            for sid, turn in list(timer_mgr._pending_turns.items()):
+                if turn.timer_task and not turn.timer_task.done():
+                    turn.timer_task.cancel()
+            timer_mgr._pending_turns.clear()
+            cleared_layers.append("feedback_timer_manager")
+        except Exception as exc:
+            logger.debug("FeedbackTimerManager clear notice: %s", exc)
+
+        try:
+            from app.feedback import session_manager as sm_mod
+            mgr = getattr(sm_mod, "_session_manager", None)
+            if mgr is not None and hasattr(mgr, "_sessions"):
+                mgr._sessions.clear()
+                cleared_layers.append("passive_session_manager")
+        except Exception as exc:
+            logger.debug("SessionManager clear notice: %s", exc)
+
+    if req.clear_repair_tasks:
+        try:
+            from app.clients.repair_client import get_repair_service_client
+            get_repair_service_client()._pending_requests.clear()
+            cleared_layers.append("repair_client_pending_requests")
+        except Exception as exc:
+            logger.debug("RepairServiceClient clear notice: %s", exc)
+
+    if req.clear_repair_patches:
+        try:
+            from app.graph.correction_patch_layer import get_correction_patch_layer
+            import json as _json
+            patch_layer = get_correction_patch_layer()
+            if target_user:
+                db_ids = {d.get("patch_id") for d in (patch_layer._db_load_all() or [])}
+                with patch_layer._lock:
+                    for k, v in list(patch_layer._mem_store.items()):
+                        if not isinstance(v, dict) or v.get("patch_id") not in db_ids:
+                            patch_layer._mem_store.pop(k, None)
+                if patch_layer.redis is not None:
+                    try:
+                        for rk in patch_layer.redis.scan_iter("patch:*"):
+                            raw = patch_layer.redis.get(rk)
+                            if raw:
+                                parsed = _json.loads(raw)
+                                if parsed.get("patch_id") not in db_ids:
+                                    patch_layer.redis.delete(rk)
+                    except Exception:
+                        pass
+            else:
+                patch_layer.clear_all()
+            cleared_layers.append("correction_patch_layer")
+        except Exception as exc:
+            logger.debug("CorrectionPatchLayer clear notice: %s", exc)
+
+        try:
+            from app.adapters_config import get_repair_engine
+            re_engine = get_repair_engine()
+            if target_user:
+                lower_user = target_user.lower()
+                keys = await re_engine.patch_layer.cache.get_keys_by_pattern(f"{re_engine.patch_layer._prefix}*")
+                for k in keys:
+                    data = await re_engine.patch_layer.cache.get(k)
+                    if not isinstance(data, dict):
+                        continue
+                    prov = data.get("provenance") if isinstance(data.get("provenance"), dict) else {}
+                    actors = {
+                        str(v).strip().lower()
+                        for v in (
+                            prov.get("proposer_username"),
+                            prov.get("actor_id"),
+                            prov.get("proposer_id"),
+                            prov.get("approver_username"),
+                            data.get("approved_by"),
+                        )
+                        if v
+                    }
+                    if lower_user in actors:
+                        await re_engine.patch_layer.cache.delete(k)
+            else:
+                await re_engine.patch_layer.clear_all()
+            cleared_layers.append("inprocess_repair_engine")
+        except Exception as exc:
+            logger.debug("In-process RepairEngine clear notice: %s", exc)
+
+    if req.clear_caches:
+        for layer_name, fn in (
+            ("intent_cache", lambda: __import__("app.engine.intent_cache", fromlist=["clear_cache"]).clear_cache()),
+            ("engine_semantic_cache", lambda: __import__("app.engine.semantic_cache", fromlist=["get_cache"]).get_cache().clear()),
+            ("retrieval_semantic_cache", lambda: __import__("app.retrieval.cache", fromlist=["get_semantic_cache"]).get_semantic_cache().clear()),
+            ("compliance_scorecard_cache", lambda: __import__("app.api.routes.compliance", fromlist=["_SCORECARD_CACHE"])._SCORECARD_CACHE.clear()),
+        ):
+            try:
+                fn()
+                cleared_layers.append(layer_name)
+            except Exception:
+                pass
+
+    logger.info(
+        "Runtime state cleared by %s (user_scope=%s): %s",
+        current_user.username,
+        target_user or "all",
+        cleared_layers,
+    )
+    return {
+        "status": "cleared",
+        "user_scope": target_user or "all",
+        "cleared_layers": cleared_layers,
+        "cleared_by": current_user.username,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 

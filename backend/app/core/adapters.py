@@ -211,12 +211,15 @@ def create_repair_config() -> RepairConfig:
     Returns:
         RepairConfig: Resulting RepairConfig instance.
     """
+    from app.config import get_settings
+    settings = get_settings()
     return RepairConfig(
         patch_ttl_days=7,
         patch_confidence_threshold=0.70,
         use_redis=False,
         enable_tier1_rules=True,
-        auto_approve_confidence=0.80,
+        auto_approve_enabled=bool(getattr(settings, "repair_auto_approve_enabled", False)),
+        auto_approve_confidence=float(getattr(settings, "repair_confidence_threshold", 0.95)),
         graph_adapter="neo4j",
         graph_uri=engine_config.NEO4J_URI,
         graph_user=engine_config.NEO4J_USER,

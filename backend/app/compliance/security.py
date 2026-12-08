@@ -143,7 +143,7 @@ def resolve_user_role(user: Any) -> Role:
         return Role.ADMIN
     if "compliance" in norm or "regulatory" in norm:
         return Role.COMPLIANCE_OFFICER
-    if "review" in norm:
+    if "review" in norm or "fund_manager" in norm or "portfolio_manager" in norm:
         return Role.REVIEWER
     if "resolv" in norm:
         return Role.RESOLVER

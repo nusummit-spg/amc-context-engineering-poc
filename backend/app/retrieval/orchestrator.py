@@ -8,11 +8,12 @@
 
 
 import asyncio
+import inspect
 import logging
 import os
 import re
 import time
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 from uuid import uuid4
 
 from app.config import get_settings
@@ -342,79 +343,87 @@ class RetrievalOrchestrator:
         )
         return chunks
 
+    @staticmethod
+    def _format_correction_banner(attr: str, val: Any, orig: Any) -> str:
+        """Build authoritative correction banner matching the synthesis system prompt contract."""
+        orig_note = (
+            f"; replaces previous value {orig}"
+            if orig not in (None, "", "canonical", "None")
+            else ""
+        )
+        return f"\n[CORRECTION PATCH APPLIED: {attr} = {val} (supersedes prior context{orig_note})]\n"
+
     async def _apply_correction_patches(
         self,
         entity_ids: list[str],
         context_text: str,
+        query: Optional[str] = None,
     ) -> tuple[str, list[dict]]:
-        """Apply correction patches (microservices-aware).
-        Tries microservices mode first if enabled, falls back to local.
+        """Apply correction patches (microservices-aware, AWS Postgres durable merge).
         Returns: (modified_context_text, applied_patches_list)
 
         Args:
             entity_ids (list[str]): Collection or list of entity ids.
             context_text (str): The context text.
+            query (Optional[str]): Optional query text for query-level patch matching.
         """
         applied: list[dict] = []
         if os.environ.get('AMC_VERIFIED_SERVING_MODE','off') == 'enforce':
             # Shadow patches have no current durable active receipt authority.
             return context_text, applied
-        if not entity_ids:
+        if not entity_ids and not (query and query.strip()):
             return context_text, applied
+
+        seen_ids: set[str] = set()
+
+        def _record_patch(pid: Optional[str], entity_id: str, attr: str, orig: Any, val: Any, conf: float, status: str) -> None:
+            if pid and pid in seen_ids:
+                return
+            if any(
+                a.get("entity_id") == entity_id
+                and a.get("attribute") == attr
+                and str(a.get("corrected")) == str(val)
+                for a in applied
+            ):
+                return
+            if pid:
+                seen_ids.add(pid)
+            applied.append({
+                "patch_id": pid,
+                "entity_id": entity_id,
+                "attribute": attr,
+                "original": orig,
+                "corrected": val,
+                "confidence": conf,
+                "status": status,
+            })
 
         # 1. Microservices mode (or explicit repair service client): call repair service over HTTP
         if self._repair_client and (getattr(self._settings, "microservices_mode", False) or getattr(self._settings, "repair_service_url", None)):
             try:
+                fn = self._repair_client.get_patches_for_entities
+                supports_query = "query" in inspect.signature(fn).parameters
+                call_args = (entity_ids, query) if supports_query else (entity_ids,)
                 if self._repair_circuit_breaker:
-                    patches = await self._repair_circuit_breaker.call(
-                        self._repair_client.get_patches_for_entities,
-                        entity_ids
-                    )
+                    patches = await self._repair_circuit_breaker.call(fn, *call_args)
                 else:
-                    patches = await self._repair_client.get_patches_for_entities(
-                        entity_ids
-                    )
+                    patches = await fn(*call_args)
 
-                if patches:
-                    correction_blocks = []
-                    seen_ms_ids = set()
-                    for p in patches:
-                        # G02-T13 / G10-T03 / W1.1-11 CONTAINMENT:
-                        # Only ACTIVE, explicitly approved patches may influence answers
-                        patch_status = p.get("status", "UNKNOWN")
-                        if patch_status != "ACTIVE":
-                            continue  # Pending patches excluded from serving
-                        if not p.get("approved", False):
-                            continue  # Require explicit human approval flag
-                        pid = p.get("patch_id")
-                        if pid and pid in seen_ms_ids:
-                            continue
-                        if pid:
-                            seen_ms_ids.add(pid)
-                        
-                        # Additional safety: check confidence for approved patches
-                        conf = p.get("confidence", 1.0)
-                        if conf >= 0.70:
-                            attr = p.get("attribute", "")
-                            val = p.get("corrected_value", "")
-                            orig = p.get("canonical_value") or p.get("original_value", "")
-                            applied.append({
-                                "patch_id": pid,
-                                "entity_id": p.get("entity_id", ""),
-                                "attribute": attr,
-                                "original": orig,
-                                "corrected": val,
-                                "confidence": conf,
-                                "status": patch_status,
-                            })
-                            correction_blocks.append(
-                                f"\n[CORRECTION PATCH APPLIED: {attr} = {val} (supersedes prior context)]\n"
-                            )
-                    if correction_blocks:
-                        context_text = "".join(correction_blocks) + context_text
-                        log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d patches from repair service: %s", len(applied), [a['attribute'] for a in applied])
-                        return context_text, applied
-
+                for p in patches or []:
+                    if p.get("status", "UNKNOWN") != "ACTIVE" or not p.get("approved", False):
+                        continue
+                    conf = float(p.get("confidence", 1.0))
+                    if conf >= 0.70:
+                        orig = p.get("canonical_value") if p.get("canonical_value") is not None else p.get("original_value", "")
+                        _record_patch(
+                            p.get("patch_id"),
+                            p.get("entity_id", ""),
+                            p.get("attribute", ""),
+                            orig,
+                            p.get("corrected_value", ""),
+                            conf,
+                            p.get("status", "ACTIVE"),
+                        )
             except Exception as exc:
                 from app.services.circuit_breaker import CircuitBreakerOpen
                 if isinstance(exc, CircuitBreakerOpen):
@@ -422,76 +431,58 @@ class RetrievalOrchestrator:
                 else:
                     log_step_error(logger, "REPAIR_SERVICE_ERROR", "Failed to apply patches from repair service: %s, falling back to local", exc)
 
-        # 2. Monolithic mode OR fallback: use local repair engine / patch layer
-        try:
-            from app.adapters_config import get_repair_engine
-            repair_engine = get_repair_engine()
-            all_patches = []
-            for entity_id in entity_ids:
-                patches = await repair_engine.patch_layer.get_patches_for_entity(entity_id)
-                all_patches.extend(patches)
+        # 2. In-process RepairEngine fallback if HTTP tier produced nothing
+        if not applied:
+            try:
+                from app.adapters_config import get_repair_engine
+                repair_engine = get_repair_engine()
+                all_patches = []
+                for entity_id in (entity_ids or [""]):
+                    patches = await repair_engine.patch_layer.get_patches_for_entity(entity_id, query_text=query)
+                    all_patches.extend(patches)
 
-            if all_patches:
-                seen_local_ids = set()
                 for p in all_patches:
-                    # G02-T13 / G10-T03 / W1.1-11 CONTAINMENT:
-                    # Only ACTIVE, explicitly approved patches may influence answers
                     patch_status = p.status.value if hasattr(p.status, "value") else getattr(p, "status", "UNKNOWN")
-                    if patch_status != "ACTIVE":
-                        continue  # Exclude PENDING, DRAFT, STAGED, CONFLICTED
-                    if not getattr(p, "approved", False):
-                        continue  # Require explicit human approval flag
-                    if p.patch_id in seen_local_ids:
+                    if patch_status != "ACTIVE" or not getattr(p, "approved", False):
                         continue
-                    seen_local_ids.add(p.patch_id)
-                    
-                    # Additional safety: check confidence
                     if p.confidence >= 0.70:
-                        applied.append({
-                            "patch_id": p.patch_id,
-                            "entity_id": p.entity_id,
-                            "attribute": p.attribute,
-                            "original": p.canonical_value if p.canonical_value is not None else p.original_value,
-                            "corrected": p.corrected_value,
-                            "confidence": p.confidence,
-                            "status": patch_status,
-                        })
-                if applied:
-                    context_text = await repair_engine.patch_layer.apply_patches_to_context(
-                        entity_ids, context_text
-                    )
-                    log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d ACTIVE patches from local repair engine: %s", len(applied), [a['attribute'] for a in applied])
-                    return context_text, applied
+                        orig = p.canonical_value if p.canonical_value is not None else p.original_value
+                        _record_patch(p.patch_id, p.entity_id, p.attribute, orig, p.corrected_value, p.confidence, patch_status)
+            except Exception as exc:
+                log_step_debug(logger, "REPAIR_LOCAL_NOTICE", "Local repair engine patch notice: %s, falling back to shadow graph", exc)
 
-        except Exception as exc:
-            log_step_debug(logger, "REPAIR_LOCAL_NOTICE", "Local repair engine patch notice: %s, falling back to shadow graph", exc)
-
-        # 3. Final local fallback: app.graph.correction_patch_layer
-        # G10-T03: Even in fallback, only ACTIVE approved patches should apply
+        # 3. Durable DB-backed CorrectionPatchLayer merge (survives container restarts & multi-worker AWS deploys)
         try:
             from app.graph.correction_patch_layer import get_correction_patch_layer, is_serving_eligible
             patch_layer = get_correction_patch_layer()
-            seen_fb_ids = set()
-            for eid in entity_ids:
-                for p in patch_layer.get_patches_for_entity(eid):
-                    if p.patch_id not in seen_fb_ids and is_serving_eligible(p, tenant="default"):
-                        seen_fb_ids.add(p.patch_id)
-                        applied.append({
-                            "patch_id": p.patch_id,
-                            "entity_id": p.entity_id,
-                            "attribute": p.attribute,
-                            "original": p.canonical_value,
-                            "corrected": p.corrected_value,
-                            "confidence": p.confidence,
-                            "status": p.status.value if hasattr(p.status, "value") else str(p.status),
-                        })
-            context_text = patch_layer.apply_patches_to_context(
-                entities=entity_ids,
-                retrieval_context=context_text
-            )
-            log_step_debug(logger, "PATCH_FALLBACK", "Applied fallback patch layer for entities: %s (%d active)", entity_ids, len(applied))
+
+            # Drop any patch from Tier 1/2 that was rolled back / revoked in the durable table
+            if applied:
+                kept = []
+                for item in applied:
+                    pid = item.get("patch_id")
+                    if pid:
+                        durable = patch_layer.get_patch_by_id(pid)
+                        if durable is not None and not is_serving_eligible(durable, tenant="default"):
+                            seen_ids.discard(pid)
+                            continue
+                    kept.append(item)
+                applied = kept
+
+            for p in patch_layer.get_patches_for_query(entity_ids=entity_ids, query_text=query):
+                if is_serving_eligible(p, tenant="default") and float(getattr(p, "confidence", 1.0) or 0.0) >= 0.70:
+                    p_status = p.status.value if hasattr(p.status, "value") else str(p.status)
+                    _record_patch(p.patch_id, p.entity_id, p.attribute, p.canonical_value, p.corrected_value, p.confidence, p_status)
         except Exception as patch_exc:
             log_step_debug(logger, "CORRECTION_PATCH_NOTICE", "Correction patch layer notice: %s", patch_exc)
+
+        if applied:
+            banners = "".join(
+                self._format_correction_banner(a.get("attribute", ""), a.get("corrected", ""), a.get("original", ""))
+                for a in applied
+            )
+            context_text = banners + context_text
+            log_step_info(logger, "REPAIR_PATCH_APPLIED", "Applied %d ACTIVE correction patch(es): %s", len(applied), [a.get("attribute") for a in applied])
 
         return context_text, applied
 
@@ -524,9 +515,13 @@ class RetrievalOrchestrator:
                 for attr in ("document_id", "document_title"):
                     val = getattr(c, attr, None)
                     if val:
-                        entity_keys.append(val)
-                        stem = os.path.splitext(str(val))[0]
-                        if stem and stem != val:
+                        val_s = str(val)
+                        # Skip multi-scheme tabular CSV chunk IDs so per-fund patches never bleed across schemes
+                        if val_s.lower().startswith("mutual_fund_data_chunk_"):
+                            continue
+                        entity_keys.append(val_s)
+                        stem = os.path.splitext(val_s)[0]
+                        if stem and stem != val_s and not stem.lower().startswith("mutual_fund_data_chunk_"):
                             entity_keys.append(stem)
         seen: set[str] = set()
         return [k for k in entity_keys if k and not (k in seen or seen.add(k))]
@@ -1412,11 +1407,12 @@ class RetrievalOrchestrator:
         applied_corrections = []
         try:
             unique_entity_keys = self._collect_patch_entity_keys(resolved_entities, intent, chunks)
-            if unique_entity_keys:
+            if unique_entity_keys or effective_query:
                 base_text = context.context_text or ""
                 context.context_text, applied_corrections = await self._apply_correction_patches(
                     entity_ids=unique_entity_keys,
-                    context_text=base_text
+                    context_text=base_text,
+                    query=effective_query,
                 )
                 if applied_corrections:
                     context.passed_quality_gate = True
@@ -2236,11 +2232,12 @@ class RetrievalOrchestrator:
         if context:
             try:
                 unique_entity_keys = self._collect_patch_entity_keys(resolved_entities, intent, chunks)
-                if unique_entity_keys:
+                if unique_entity_keys or effective_query:
                     base_text = context.context_text or ""
                     context.context_text, applied_corrections = await self._apply_correction_patches(
                         entity_ids=unique_entity_keys,
                         context_text=base_text,
+                        query=effective_query,
                     )
                     if applied_corrections:
                         context.passed_quality_gate = True

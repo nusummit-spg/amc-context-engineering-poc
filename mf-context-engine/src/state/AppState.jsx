@@ -1455,6 +1455,7 @@ export function AppStateProvider({ children }) {
   useEffect(() => {
     async function loadBackendData() {
       if (!isAuthenticated || !authToken) return;
+      if (!isAdminRole(authSession?.userRole)) return;
       try {
         const u = await fetchUsers();
         const rawList = Array.isArray(u) ? u : u?.users;

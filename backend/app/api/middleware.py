@@ -58,12 +58,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(prefix) for prefix in EXEMPT_PREFIXES):
             return await call_next(request)
 
-        # 1. IP-level rate limiting
+        # 1. IP-level rate limiting (honor X-Forwarded-For when proxied via loopback)
         client_ip = "127.0.0.1"
         if request.client and request.client.host:
             client_ip = request.client.host
 
-        # Loopback / local development traffic is exempt from strict IP rate limiting
+        forwarded_for = request.headers.get("x-forwarded-for")
+        if client_ip in ("127.0.0.1", "::1", "localhost", "testclient") and forwarded_for:
+            proxied_ip = forwarded_for.split(",")[0].strip()
+            if proxied_ip:
+                client_ip = proxied_ip
+
+        # Direct local loopback traffic (without proxy forwarding) is exempt from strict IP rate limiting
         if client_ip in ("127.0.0.1", "::1", "localhost", "testclient"):
             return await call_next(request)
 
@@ -140,6 +146,8 @@ class ValidationMiddleware(BaseHTTPMiddleware):
 
         response.headers["X-Process-Time"] = f"{int(latency_ms)}ms"
         response.headers["X-Process-Time-Ms"] = f"{latency_ms:.2f}"
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
 

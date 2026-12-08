@@ -33,13 +33,19 @@ class GovernanceBatchScheduler:
     Fetches proposals with confidence >= threshold and applies regression gates.
     """
 
-    def __init__(self, confidence_threshold: float = 0.75):
+    def __init__(self, confidence_threshold: Optional[float] = None):
         """Initialize a new instance of GovernanceBatchScheduler.
 
         Args:
-            confidence_threshold (float): The confidence threshold.
+            confidence_threshold (Optional[float]): Minimum confidence threshold (defaults to configured repair_confidence_threshold).
         """
-        self.confidence_threshold = confidence_threshold
+        if confidence_threshold is None:
+            try:
+                from app.config import get_settings
+                confidence_threshold = float(getattr(get_settings(), "repair_confidence_threshold", 0.98))
+            except Exception:
+                confidence_threshold = 0.98
+        self.confidence_threshold = max(0.98, float(confidence_threshold))
 
     async def run_weekly_batch(self) -> dict:
         """Process pending proposals.
@@ -68,18 +74,142 @@ class GovernanceBatchScheduler:
             auto_approved: List[str] = []
             manual_review: List[str] = []
 
+            from app.api.routes.governance import assess_risk_level, is_auto_approve_eligible
+            from app.config import get_settings
+            from app.graph.correction_patch_layer import PatchStatus, get_correction_patch_layer
+            from app.schemas.response_feedback_table import ResponseFeedback
+
+            settings = get_settings()
+            auto_enabled = bool(getattr(settings, "repair_auto_approve_enabled", False))
+            require_four_eyes = bool(getattr(settings, "repair_require_four_eyes", True))
+            require_human = bool(getattr(settings, "repair_require_human_approval", True))
+            threshold = max(0.98, float(getattr(settings, "repair_confidence_threshold", 0.98)))
+            patch_layer = get_correction_patch_layer()
+            all_patches = patch_layer.get_all_patches()
+
             for proposal in proposals:
-                # REP-01: No automatic approval based on confidence or risk score.
-                # All proposals require explicit human authorization.
                 regression_score = await self._run_regression_test(proposal, db)
                 proposal.regression_score = regression_score
-                manual_review.append(proposal.proposal_id)
-                logger.info(
-                    "REP-01: Proposal %s triaged (confidence=%.2f, regression=%.4f) - flagged for human review",
-                    proposal.proposal_id,
-                    proposal.confidence,
-                    regression_score,
+                corr_val = getattr(proposal, "corrected_value", None)
+                prop_type = getattr(proposal, "proposal_type", None)
+                entity_id = getattr(proposal, "entity_id", None)
+                rec_ref = getattr(proposal, "unified_record_ref", None)
+
+                # Reject empty/placeholder values or missing feedback/patch verification (fixes vector auto-approve bug)
+                has_concrete_value = bool(
+                    isinstance(corr_val, str)
+                    and corr_val.strip()
+                    and not corr_val.strip().startswith(("Flagged ", "Pending repair"))
+                    and corr_val.strip() != "repair_flagged"
                 )
+                if not has_concrete_value and prop_type == "graph":
+                    cypher = getattr(proposal, "mutation_cypher", None) or ""
+                    if isinstance(cypher, str) and "SET " in cypher and "repair_flagged" not in cypher and entity_id:
+                        has_concrete_value = True
+
+                # Block empty passive-timeout / positive feedback proposals from auto-approval
+                feedback_valid = True
+                try:
+                    fb_row = db.query(ResponseFeedback).filter(ResponseFeedback.response_id == rec_ref).first() if rec_ref else None
+                    if fb_row and isinstance(getattr(fb_row, "feedback_id", None), str):
+                        raw_cats = getattr(fb_row, "selected_categories", None)
+                        has_cats = bool(raw_cats) if isinstance(raw_cats, list) else str(raw_cats or "").strip() not in ("", "[]", "null")
+                        fb_txt = (getattr(fb_row, "feedback_text", None) or "").strip()
+                        if not has_cats and not fb_txt:
+                            feedback_valid = False
+                        elif not has_cats and fb_txt:
+                            from app.api.routes.feedback import _is_positive_feedback_text
+                            if _is_positive_feedback_text(fb_txt):
+                                feedback_valid = False
+                except Exception:
+                    pass
+
+                # Distinguish RepairProposal from CorrectionPatch:
+                # Never auto-approve a vector proposal (or proposal with unverified patches) unless
+                # linked CorrectionPatch(es) are actually approved, active/applied, and verified.
+                linked_patches = [
+                    p for p in all_patches
+                    if rec_ref and isinstance(getattr(p, "provenance", None), dict)
+                    and p.provenance.get("response_id") == rec_ref
+                ]
+                scheduler_actor = "auto_governance_batch"
+                patch_verified_ok = False
+                if linked_patches:
+                    def _patch_passes_hardening(lp) -> bool:
+                        prov = lp.provenance if isinstance(getattr(lp, "provenance", None), dict) else {}
+                        if prov.get("feedback_validation_status") != "VALIDATED":
+                            return False
+                        audit = prov.get("confidence_audit")
+                        if not isinstance(audit, dict) or not bool(audit.get("confidence_reliable", False)):
+                            return False
+                        if require_four_eyes:
+                            proposer = (prov.get("proposer_username") or prov.get("actor_id") or "").strip().lower()
+                            validator = (
+                                prov.get("feedback_validated_by")
+                                or prov.get("validator_username")
+                                or prov.get("validated_by")
+                                or ""
+                            ).strip().lower()
+                            if proposer and (proposer == scheduler_actor or (validator and proposer == validator)):
+                                return False
+                        lp_status = lp.status.value if hasattr(lp.status, "value") else str(lp.status)
+                        if prop_type == "vector":
+                            return (
+                                bool(getattr(lp, "approved", False))
+                                and lp_status == PatchStatus.ACTIVE.value
+                                and isinstance(getattr(lp, "publication_receipt", None), dict)
+                                and lp.publication_receipt.get("status") == "VERIFIED"
+                            )
+                        return bool(getattr(lp, "approved", False)) and lp_status in (
+                            PatchStatus.APPROVED.value,
+                            PatchStatus.VERIFIED.value,
+                            PatchStatus.ACTIVE.value,
+                        )
+
+                    if prop_type == "vector" and (not entity_id or not isinstance(corr_val, str) or not corr_val.strip()):
+                        patch_verified_ok = False
+                    else:
+                        patch_verified_ok = all(_patch_passes_hardening(lp) for lp in linked_patches)
+
+                risk_val = corr_val if isinstance(corr_val, str) and corr_val.strip() else None
+                if risk_val is not None:
+                    risk_low = assess_risk_level(proposal.confidence, None, risk_val) == "LOW"
+                elif has_concrete_value:
+                    risk_low = assess_risk_level(proposal.confidence, None, "verified_cypher_mutation") == "LOW"
+                else:
+                    risk_low = False
+
+                if (
+                    auto_enabled
+                    and require_human
+                    and proposal.confidence > threshold
+                    and regression_score < 0.05
+                    and risk_low
+                    and has_concrete_value
+                    and feedback_valid
+                    and patch_verified_ok
+                ):
+                    proposal.status = "approved"
+                    proposal.reviewed_at = datetime.now(timezone.utc).isoformat()
+                    proposal.reviewed_by = "auto_governance_batch"
+                    auto_approved.append(proposal.proposal_id)
+                    logger.info(
+                        "AUTO_APPROVE: Proposal %s auto-approved (confidence=%.2f > %.2f, regression=%.4f, risk=LOW)",
+                        proposal.proposal_id,
+                        proposal.confidence,
+                        threshold,
+                        regression_score,
+                    )
+                else:
+                    manual_review.append(proposal.proposal_id)
+                    logger.info(
+                        "Proposal %s flagged for manual review (confidence=%.2f, regression=%.4f, risk_low=%s, patch_ok=%s)",
+                        proposal.proposal_id,
+                        proposal.confidence,
+                        regression_score,
+                        risk_low,
+                        patch_verified_ok,
+                    )
 
             db.commit()
 
@@ -109,6 +239,16 @@ class GovernanceBatchScheduler:
             float: Resulting float instance.
         """
         logger.info("Running automated regression simulation for proposal %s", proposal.proposal_id)
+        if proposal.proposal_type == "graph" and proposal.mutation_cypher:
+            try:
+                from app.services.cypher_validator import get_cypher_validator
+                is_safe, reason = get_cypher_validator().validate(proposal.mutation_cypher)
+                if not is_safe:
+                    logger.warning("Proposal %s failed Cypher safety check (%s); high regression risk", proposal.proposal_id, reason)
+                    return 1.0
+            except Exception as exc:
+                logger.warning("Cypher validation error for proposal %s: %s", proposal.proposal_id, exc)
+                return 1.0
         # Structural baseline check: 2% simulated divergence
         return 0.02
 

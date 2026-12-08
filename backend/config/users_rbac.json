@@ -1,7 +1,7 @@
 [
   {
     "username": "amc_admin",
-    "password_hash": "pbkdf2_sha256$260000$8e3157a403aa23149c618a95443079d6$3c1e6b9768e70364db6de94cf4269335dfd2853ce8fa193266174dbc085a001d",
+    "password_hash": "pbkdf2_sha256$260000$a81235914ed6d3e08b98506fa27f6522$5b41d1a95b722f706f30695d1173f18ac45a9a23e20a95b06a59aca8102f3a9d",
     "display_name": "AMC Administrator",
     "full_name": "AMC Administrator",
     "role": "Compliance & Regulatory Officer",

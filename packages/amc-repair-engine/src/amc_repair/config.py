@@ -2,7 +2,7 @@
 Configuration schema for repair engine.
 """
 from typing import Dict, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 class RepairConfig(BaseModel):
     """Configuration for repair engine behavior."""
@@ -20,8 +20,26 @@ class RepairConfig(BaseModel):
     tier1_stop_confidence: float = Field(default=0.90, ge=0.0, le=1.0)
 
     # Governance Batch Configuration
-    auto_approve_confidence: float = Field(default=0.80, ge=0.0, le=1.0)
+    auto_approve_enabled: bool = Field(default=False)
+    auto_approve_confidence: float = Field(default=0.98, ge=0.0, le=1.0)
+    require_human_approval: bool = Field(default=True)
+    require_four_eyes: bool = Field(default=True)
     batch_size: int = Field(default=100, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def _validate_hardening_controls(self) -> "RepairConfig":
+        """Fail fast on unsafe auto-approval configuration."""
+        if self.auto_approve_enabled:
+            errors = []
+            if self.auto_approve_confidence < 0.98:
+                errors.append("auto_approve_confidence must be >= 0.98 when auto_approve_enabled=True")
+            if not self.require_human_approval:
+                errors.append("require_human_approval must be True when auto_approve_enabled=True")
+            if not self.require_four_eyes:
+                errors.append("require_four_eyes must be True when auto_approve_enabled=True")
+            if errors:
+                raise ValueError("Unsafe RepairConfig: " + "; ".join(errors))
+        return self
 
     # Graph Adapter Configuration
     graph_adapter: Literal["neo4j", "memory", "custom"] = Field(default="memory")

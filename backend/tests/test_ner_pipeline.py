@@ -48,3 +48,21 @@ def test_extract_claim_with_original_query(pipeline):
 def test_extract_empty_or_clarification(pipeline):
     claim = pipeline.extract_structured_claim("Can you tell me more about this fund?")
     assert claim is None
+
+
+def test_extract_claim_preserves_query_entity_aliases_and_acronyms(pipeline):
+    feedback = "The return of Tata Consultancy Scheme should be 19.0% instead of 18.4%."
+    orig_query = "What were Tata Consultancy Services (TCS) FY2024 revenue, net profit (PAT), and operating margin?"
+    claim = pipeline.extract_structured_claim(feedback, original_query=orig_query)
+    assert claim is not None
+    assert claim.attribute == "RETURN"
+    assert claim.asserted_value == "19.0"
+    assert claim.rejected_value == "18.4"
+    lowered = [c.lower() for c in claim.entity_candidates]
+    assert "tata consultancy scheme" in lowered
+    assert any("tata consultancy services" in c for c in lowered)
+    assert "tcs" in lowered
+
+    uti_entities = [e.lower() for e in pipeline._extract_entities("What is the dividend yield of UTI Asset Management Company?")]
+    assert any("uti asset management company" in e for e in uti_entities)
+    assert pipeline._detect_attribute("Operating margin was 18.4%") == "OPERATING_MARGIN"

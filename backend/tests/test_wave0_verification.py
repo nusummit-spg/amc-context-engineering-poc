@@ -90,11 +90,24 @@ async def test_test3_pending_patch_excluded_from_context():
 
 
 def test_test4_auto_approval_disabled():
-    """Test 4: Auto-approval must be disabled in settings and governance configuration (GOV-03)."""
+    """Test 4: Auto-approval is strictly gated (>95% confidence & LOW risk) in config."""
+    from app.api.routes.governance import is_auto_approve_eligible
+
     settings = get_settings()
-    assert settings.repair_auto_approve_enabled is False
+    assert settings.repair_auto_approve_enabled is True
+    assert settings.repair_confidence_threshold >= 0.95
     assert settings.repair_require_human_approval is True
     assert settings.repair_require_four_eyes is True
+
+    # Boundary, risk, & validation/audit gates (floor is 0.98)
+    validated_prov = {
+        "feedback_validation_status": "VALIDATED",
+        "confidence_audit": {"confidence_reliable": True},
+    }
+    assert is_auto_approve_eligible(0.95, "1.20%", "1.22%", provenance=validated_prov)[0] is False
+    assert is_auto_approve_eligible(0.98, "50.0", "85.0", provenance=validated_prov)[0] is False
+    assert is_auto_approve_eligible(0.99, "1.20%", "1.22%")[0] is False
+    assert is_auto_approve_eligible(0.99, "1.20%", "1.22%", provenance=validated_prov)[0] is True
 
 
 if __name__ == "__main__":

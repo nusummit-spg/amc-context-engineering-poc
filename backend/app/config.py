@@ -47,6 +47,14 @@ class Settings(BaseSettings):
     groq_secret_id: str = ""
     groq_secret_json_key: str = "GROQ_API_KEY"
 
+    # --- Redis (AWS ElastiCache / Docker shared cache) ---
+    redis_host: str = "localhost"
+    redis_port: int = 6379
+    redis_db: int = 0
+    redis_password: Optional[str] = None
+    redis_ssl: bool = False
+    redis_url: Optional[str] = None
+
     # --- Groq LLM Configuration (API-key based) ---
     llm_provider: str = "groq"
     groq_api_key: str = ""
@@ -99,11 +107,11 @@ class Settings(BaseSettings):
     feedback_cache_enabled: bool = True               # Enable short-TTL status cache (Phase 5)
     feedback_cache_ttl_seconds: float = 10.0          # TTL in seconds for feedback status cache (Phase 5)
     
-    # --- Repair Safety (G02-T12, G10-T01: Wave 0 Containment) ---
-    repair_auto_approve_enabled: bool = False         # G02-T12: DISABLED - no auto-promotion
-    repair_confidence_threshold: float = 0.95         # Advisory only, not authorization
-    repair_require_human_approval: bool = True        # All repairs require explicit approval
-    repair_require_four_eyes: bool = True             # G10-T09: Proposer cannot self-approve
+    # --- Repair Safety (Auto-Approval enabled for >98% confidence & LOW risk) ---
+    repair_auto_approve_enabled: bool = True          # Auto-approve only when confidence > 0.98 & risk == LOW
+    repair_confidence_threshold: float = 0.98         # Strict floor: confidence must be >= 0.98 (strictly > 0.98 at gate)
+    repair_require_human_approval: bool = True        # Mandatory for changes not meeting auto-approval gate
+    repair_require_four_eyes: bool = True             # G10-T09: Proposer cannot self-approve for manual review
     repair_min_approvers: int = 1                     # Minimum number of approvers required
     repair_approval_roles: list[str] = Field(         # Roles authorized to approve repairs
         default_factory=lambda: ["GOVERNANCE_APPROVER", "ADMIN"]
@@ -118,6 +126,11 @@ class Settings(BaseSettings):
             "all"  # Catch-all: ALL repairs require approval
         ]
     )
+
+    # --- Confidence Score Audit (Phase 3) ---
+    confidence_audit_enabled: bool = True
+    confidence_min_factual_alignment: float = 0.70
+    confidence_unreliable_cap: float = 0.85
 
     # ── Microservices Configuration ──────────────────────────────
     microservices_mode: bool = Field(
@@ -259,6 +272,24 @@ class Settings(BaseSettings):
         # Compliance checks
         if self.tier2_nli_confidence_threshold < 0.5 or self.tier2_nli_confidence_threshold > 1.0:
             errors.append("tier2_nli_confidence_threshold must be between 0.5 and 1.0")
+        if self.repair_confidence_threshold < 0.0 or self.repair_confidence_threshold > 1.0:
+            errors.append("repair_confidence_threshold must be between 0.0 and 1.0")
+        if self.repair_auto_approve_enabled:
+            if not self.repair_require_human_approval:
+                errors.append(
+                    "repair_require_human_approval must be True when auto-approval is enabled "
+                    "(ensures fallback to human review for edge cases)"
+                )
+            if not self.repair_require_four_eyes:
+                errors.append(
+                    "repair_require_four_eyes must be True when auto-approval is enabled "
+                    "(ensures independent review even for automated approvals)"
+                )
+            if self.repair_confidence_threshold < 0.98:
+                errors.append(
+                    "repair_confidence_threshold must be >= 0.98 for auto-approval "
+                    "(current implementation lacks feedback correctness validation)"
+                )
         
         if errors:
             raise ValueError(f"Configuration validation failed:\n" + "\n".join(f"  - {e}" for e in errors))

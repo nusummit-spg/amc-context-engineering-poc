@@ -190,12 +190,21 @@ export default function GovernancePage() {
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await runGovernanceBatch(0.95, "LOW", false);
-      const recCount = res.recommended_for_approval ?? res.approved ?? 0;
-      const reviewCount = res.requires_detailed_review ?? 0;
-      setSuccessMsg(
-        `Review categorization completed: ${recCount} high-confidence (>=95%) LOW-risk patch(es) recommended for approval, ${reviewCount} require detailed review. Explicit human approval and promotion remain required per REP-01.`
-      );
+      const res = await runGovernanceBatch(0.98, "LOW", false);
+      if (res.status === "completed") {
+        const appCount = res.approved ?? 0;
+        const actCount = res.activated ?? 0;
+        const revCount = res.needs_review ?? 0;
+        setSuccessMsg(
+          `Auto-governance batch completed: ${appCount} patch(es) auto-approved (${actCount} activated), ${revCount} require manual review.`
+        );
+      } else {
+        const recCount = res.recommended_for_approval ?? res.approved ?? 0;
+        const reviewCount = res.requires_detailed_review ?? res.needs_review ?? 0;
+        setSuccessMsg(
+          `Review categorization completed: ${recCount} high-confidence (>98%) LOW-risk patch(es) recommended for approval, ${reviewCount} require detailed review. Explicit human approval and promotion remain required per REP-01.`
+        );
+      }
       await loadData();
     } catch (err) {
       console.error("FRONTEND: runGovernanceBatch error:", err);
@@ -206,7 +215,9 @@ export default function GovernancePage() {
   };
 
   const highRiskCount = corrections.filter((c) => c.risk_level === "HIGH").length;
-  const autoEligibleCount = corrections.filter((c) => c.confidence >= 0.95 && c.risk_level === "LOW").length;
+  const autoEligibleCount = corrections.filter((c) =>
+    Boolean(c.auto_approve_eligible ?? (c.confidence > 0.98 && c.risk_level === "LOW"))
+  ).length;
 
   return (
     <div style={{ padding: "8px 0" }}>
@@ -230,7 +241,7 @@ export default function GovernancePage() {
             disabled={loading || actionInProgress || autoBatchLoading}
             icon={Zap}
             style={{ background: "#059669", borderColor: "#059669" }}
-            title="Automatically promote all pending patches with confidence >= 95% and LOW risk to canonical Neo4j graph"
+            title="Automatically promote all pending patches with confidence > 98%, LOW risk, validated feedback, reliable confidence audit, and four-eyes separation"
           >
             {autoBatchLoading ? "Running Auto-Batch..." : `Run Auto-Approve Batch (${autoEligibleCount})`}
           </Button>
@@ -317,11 +328,11 @@ export default function GovernancePage() {
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Zap size={16} color="#059669" />
           <span>
-            <strong>100% Hands-Free Auto-Approval:</strong> Patches with confidence &ge; 95% and LOW risk are automatically promoted to the canonical Neo4j graph without requiring manual compliance clicks.
+            <strong>Hardened Auto-Approval:</strong> Patches with confidence &gt; 98%, LOW risk, validated feedback, reliable confidence audit, and four-eyes compliance are eligible for automated promotion; all others require manual review.
           </span>
         </div>
         <span style={{ fontSize: 11, fontWeight: 600, color: "#059669", background: "white", padding: "2px 8px", borderRadius: 4, border: "1px solid rgba(5, 150, 105, 0.3)", whiteSpace: "nowrap" }}>
-          Policy: &ge; 95% Conf / LOW Risk
+          Policy: &gt; 98% Conf / Validated / Four-Eyes
         </span>
       </div>
 
@@ -488,7 +499,7 @@ export default function GovernancePage() {
                           >
                             {confPct}%
                           </span>
-                          {confPct >= 95 && c.risk_level === "LOW" && (
+                          {Boolean(c.auto_approve_eligible ?? (c.confidence > 0.98 && c.risk_level === "LOW")) && (
                             <span
                               style={{
                                 display: "inline-flex",
@@ -502,7 +513,7 @@ export default function GovernancePage() {
                                 color: "#059669",
                                 border: "1px solid rgba(16, 185, 129, 0.3)",
                               }}
-                              title="Eligible for 100% hands-free automatic approval (>= 95% confidence, LOW risk)"
+                              title="Eligible for hardened automatic approval (> 98% confidence, LOW risk, validated feedback, reliable audit, four-eyes)"
                             >
                               <Zap size={10} /> AUTO
                             </span>
@@ -738,9 +749,15 @@ export default function GovernancePage() {
             className="card"
             style={{
               width: 580,
+              maxWidth: "95vw",
               maxHeight: "85vh",
               overflowY: "auto",
               padding: 24,
+              backgroundColor: "var(--color-surface, #ffffff)",
+              position: "relative",
+              zIndex: 1,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
               boxShadow: "0 20px 25px -5px rgba(0,0,0,0.2)",
             }}
           >
@@ -856,7 +873,17 @@ export default function GovernancePage() {
             zIndex: 9999,
           }}
         >
-          <div className="card" style={{ width: 460, padding: 22 }}>
+          <div
+            className="card"
+            style={{
+              width: 460,
+              maxWidth: "95vw",
+              padding: 22,
+              backgroundColor: "var(--color-surface, #ffffff)",
+              position: "relative",
+              zIndex: 1,
+            }}
+          >
             <h3 style={{ margin: "0 0 10px 0", fontSize: 16, color: "#dc2626", display: "flex", alignItems: "center", gap: 8 }}>
               <XCircle size={18} />
               Reject Correction Patch

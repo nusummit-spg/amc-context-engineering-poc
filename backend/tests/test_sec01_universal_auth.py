@@ -353,26 +353,53 @@ class TestSecureEnrollment:
 
 
 # ============================================================================
-# REP-01: No Confidence-Based Auto-Approval
+# Auto-Approval Gate Verification
 # ============================================================================
 
 class TestNoAutoApproval:
-    """Verify that confidence-based auto-approval is disabled."""
-    
-    def test_run_batch_does_not_auto_approve(self, client, admin_headers):
-        """POST /api/governance/run-batch only categorizes, does not auto-approve."""
+    """Verify run-batch respects auto-approval flag and strict >95% + LOW risk gates."""
+
+    def test_run_batch_does_not_auto_approve(self, client, admin_headers, monkeypatch):
+        """When repair_auto_approve_enabled is False, POST /api/governance/run-batch only categorizes."""
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "repair_auto_approve_enabled", False)
         response = client.post("/api/governance/run-batch", json={
             "auto_approve_threshold": 0.95,
             "max_risk_level": "LOW",
             "dry_run": False
         }, headers=admin_headers)
-        
+
         assert response.status_code == 200
         data = response.json()
-        # REP-01 compliance: should return categorization, not approvals
         assert data.get("status") == "review_categorization_completed"
         assert "REP-01 COMPLIANCE" in data.get("message", "")
-        # Should not have auto-approved anything
         assert "recommended_for_approval" in data
         assert "recommended_for_rejection" in data
         assert "requires_detailed_review" in data
+
+    def test_run_batch_enabled_rejects_boundary_and_high_risk(self, client, admin_headers):
+        """When enabled, run-batch never auto-approves <= 0.95 or non-LOW risk patches."""
+        from app.graph.correction_patch_layer import get_correction_patch_layer
+
+        layer = get_correction_patch_layer()
+        layer.clear_all()
+        try:
+            p_boundary = layer.add_correction("E_BOUND", "TER", "1.00%", "1.02%", 0.95, approved=False)["patch_id"]
+            p_high = layer.add_correction("E_HIGH", "NAV", "50.0", "85.0", 0.99, approved=False)["patch_id"]
+
+            response = client.post("/api/governance/run-batch", json={
+                "auto_approve_threshold": 0.80,
+                "max_risk_level": "LOW",
+                "dry_run": False,
+            }, headers=admin_headers)
+
+            assert response.status_code == 200
+            data = response.json()
+            assert data.get("status") == "completed"
+            assert p_boundary not in data.get("approved_patches", [])
+            assert p_high not in data.get("approved_patches", [])
+            assert p_boundary in data.get("needs_review_patches", [])
+            assert p_high in data.get("needs_review_patches", [])
+        finally:
+            layer.clear_all()

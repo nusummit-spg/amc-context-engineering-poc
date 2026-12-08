@@ -43,6 +43,7 @@ class RepairProposalService:
         record: UnifiedEvaluationRecord,
         db: Session,
         is_approved: bool = False,
+        override_confidence: Optional[float] = None,
     ) -> RepairProposal:
         """Create repair proposal based on record's repair_target and evaluation results.
 
@@ -50,6 +51,7 @@ class RepairProposalService:
             record (UnifiedEvaluationRecord): The record.
             db (Session): Database session instance.
             is_approved (bool): Whether proposal is already approved via auto-repair.
+            override_confidence (Optional[float]): Audited/capped confidence override when available.
 
         Returns:
             RepairProposal: Resulting RepairProposal instance.
@@ -80,9 +82,21 @@ class RepairProposalService:
         )
 
         if repair_target_str == "graph":
-            proposal = self._create_graph_proposal(proposal_id, record, db, is_approved=is_approved)
+            proposal = self._create_graph_proposal(
+                proposal_id,
+                record,
+                db,
+                is_approved=is_approved,
+                override_confidence=override_confidence,
+            )
         elif repair_target_str == "vector":
-            proposal = self._create_vector_proposal(proposal_id, record, db, is_approved=is_approved)
+            proposal = self._create_vector_proposal(
+                proposal_id,
+                record,
+                db,
+                is_approved=is_approved,
+                override_confidence=override_confidence,
+            )
         else:
             raise ValueError(f"Unknown repair target: {record.repair_target}")
 
@@ -105,6 +119,7 @@ class RepairProposalService:
         record: UnifiedEvaluationRecord,
         db: Session,
         is_approved: bool = False,
+        override_confidence: Optional[float] = None,
     ) -> RepairProposal:
         """Generate safe Cypher mutation proposal for knowledge graph correction.
 
@@ -190,7 +205,11 @@ RETURN e
         if not affected_nodes:
             affected_nodes = [entity_id]
 
-        confidence = record.adjudication_confidence or 0.85
+        confidence = (
+            float(override_confidence)
+            if override_confidence is not None
+            else (record.adjudication_confidence or 0.85)
+        )
 
         return RepairProposal(
             proposal_id=proposal_id,
@@ -213,6 +232,7 @@ RETURN e
         record: UnifiedEvaluationRecord,
         db: Session,
         is_approved: bool = False,
+        override_confidence: Optional[float] = None,
     ) -> RepairProposal:
         """Generate vector store reindexing proposal.
 
@@ -251,7 +271,11 @@ RETURN e
         if not document_ids:
             document_ids = [f"doc_{record.response_id}"]
 
-        confidence = record.adjudication_confidence or 0.80
+        confidence = (
+            float(override_confidence)
+            if override_confidence is not None
+            else (record.adjudication_confidence or 0.80)
+        )
         entity_id = None
         attribute = None
         corrected_value = None

@@ -16,6 +16,8 @@ Backed by Redis with an in-memory fallback.
 
 import json
 import logging
+import os
+import re
 import threading
 import uuid
 from dataclasses import asdict, dataclass
@@ -453,6 +455,7 @@ class CorrectionPatchLayer:
             corrected_value=corrected_value,
             confidence=round(float(confidence), 3),
             provenance=provenance or {},
+            status=PatchStatus.APPROVED if approved else PatchStatus.PENDING,
             approved=approved,
             created_at=now.isoformat() + "Z",
             expires_at=expires_at,
@@ -609,23 +612,110 @@ class CorrectionPatchLayer:
 
         return patches
 
-    def get_patches_for_entity(self, entity_id: str) -> List[CorrectionPatch]:
-        """Retrieve patches matching entity_id or provenance entity_name (case-insensitive)."""
+    _ENTITY_WRAPPER_TOKENS = frozenset({
+        "fund", "scheme", "etf", "plan", "company", "co", "ltd", "limited",
+        "inc", "corp", "corporation", "services", "service", "pvt", "private",
+        "the", "of", "and", "option", "growth", "direct", "regular", "idcw",
+        "dividend", "payout", "reinvestment", "series", "class",
+    })
+    _GENERIC_ALIAS_BLOCKLIST = frozenset({
+        "the", "a", "an", "of", "and", "in", "on", "for", "to",
+        "icici", "hdfc", "kotak", "sbi", "axis", "uti", "tata", "nippon", "dsp", "absl", "mirae",
+        "mid cap fund", "large cap fund", "small cap fund", "growth plan", "direct plan", "regular plan",
+    })
+
+    @staticmethod
+    def _is_chunk_or_doc_id(val: str) -> bool:
+        low = (val or "").strip().lower()
+        return low.startswith("mutual_fund_data_chunk_") or low.endswith((".csv", ".txt", ".pdf"))
+
+    @staticmethod
+    def _normalize_query_text(text: Optional[str]) -> str:
+        """Normalize query text for resilient patch provenance comparison."""
+        return " ".join(re.sub(r"[^\w\s]|_", " ", (text or "").lower()).split())
+
+    @classmethod
+    def _core_entity_tokens(cls, text: Optional[str]) -> set[str]:
+        """Extract distinctive core tokens after canonicalizing wrappers and AMC abbreviations."""
+        norm = re.sub(r"\basset\s+management\b", "amc", (text or "").lower())
+        words = re.sub(r"[^\w\s]|_", " ", norm).split()
+        return {w for w in words if w and w not in cls._ENTITY_WRAPPER_TOKENS}
+
+    @classmethod
+    def _patch_matches(
+        cls,
+        patch: CorrectionPatch,
+        entity_id: Optional[str] = None,
+        query_text: Optional[str] = None,
+    ) -> bool:
+        """Match patch against entity IDs, provenance aliases, core entity tokens, or query text."""
+        prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+        if query_text and prov.get("query_text"):
+            if cls._normalize_query_text(query_text) == cls._normalize_query_text(str(prov.get("query_text"))):
+                return True
+
         target = (entity_id or "").strip().lower()
         if not target:
+            return False
+        if cls._is_chunk_or_doc_id(target) and not cls._is_chunk_or_doc_id(patch.entity_id or ""):
+            return False
+
+        aliases = prov.get("entity_aliases") or []
+        p_ename = str(prov.get("entity_name") or "").strip()
+        primary_names = {str(patch.entity_id or "").strip().lower(), p_ename.lower()}
+        candidates = [patch.entity_id or "", p_ename, *(str(a) for a in aliases if a)]
+        t_core = cls._core_entity_tokens(target)
+
+        for raw in candidates:
+            c = raw.strip().lower()
+            if not c:
+                continue
+            if c not in primary_names and (c in cls._GENERIC_ALIAS_BLOCKLIST or cls._is_chunk_or_doc_id(c)):
+                continue
+            if c == target:
+                return True
+            c_core = cls._core_entity_tokens(c)
+            if t_core and c_core:
+                if t_core == c_core:
+                    return True
+                # Only match partial name if the extra tokens are pure corporate/plan wrappers (never a different fund sub-category like 'fmcg' vs 'large mid cap')
+                if (c in primary_names or len(c_core) >= 2) and (t_core < c_core or c_core < t_core):
+                    # Ensure strict subset only differs on plan/corporate wrappers (handled above via _ENTITY_WRAPPER_TOKENS)
+                    # Wait: t_core already excludes _ENTITY_WRAPPER_TOKENS, so different sub-strategies won't be subsets!
+                    if min(len(t_core), len(c_core)) >= 2 and (len(t_core) == 1 or len(c_core) == 1 or abs(len(t_core) - len(c_core)) <= 1):
+                        smaller, larger = (t_core, c_core) if len(t_core) < len(c_core) else (c_core, t_core)
+                        if smaller >= {"icici", "prudential"} and len(smaller) == 2 and len(larger) >= 4:
+                            continue
+                        return True
+        return False
+
+    def get_patches_for_entity(
+        self,
+        entity_id: str,
+        query_text: Optional[str] = None,
+    ) -> List[CorrectionPatch]:
+        """Retrieve patches matching entity_id, aliases, core tokens, or original query_text."""
+        target = (entity_id or "").strip()
+        if not target and not (query_text and query_text.strip()):
             return []
         all_p = self.get_all_patches()
+        return [p for p in all_p if self._patch_matches(p, target, query_text=query_text)]
+
+    def get_patches_for_query(
+        self,
+        entity_ids: Optional[List[str]] = None,
+        query_text: Optional[str] = None,
+    ) -> List[CorrectionPatch]:
+        """Retrieve unique patches matching any entity key or the original query text."""
+        all_p = self.get_all_patches()
         matched: List[CorrectionPatch] = []
-        for p in all_p:
-            p_eid = (p.entity_id or "").strip().lower()
-            p_ename = ""
-            if isinstance(p.provenance, dict):
-                p_ename = str(p.provenance.get("entity_name") or "").strip().lower()
-            if (
-                p_eid == target
-                or (p_ename and (p_ename == target or target in p_ename or p_ename in target))
-            ):
-                matched.append(p)
+        seen_ids: set[str] = set()
+        keys = [e for e in (entity_ids or []) if e and str(e).strip()] or [None]
+        for eid in keys:
+            for p in all_p:
+                if p.patch_id not in seen_ids and self._patch_matches(p, eid, query_text=query_text):
+                    seen_ids.add(p.patch_id)
+                    matched.append(p)
         return matched
 
     def get_all_pending(self) -> List[CorrectionPatch]:
@@ -639,45 +729,51 @@ class CorrectionPatchLayer:
     def apply_patches_to_context(
         self,
         entities: List[str],
-        retrieval_context: str
+        retrieval_context: str,
+        query: Optional[str] = None,
     ) -> str:
         """Convert apply patches into context.
 
         Args:
             entities (List[str]): List of entity identifiers or objects.
             retrieval_context (str): The retrieval context.
+            query (Optional[str]): Optional user query text for query-level patch matching.
 
         Returns:
             str: Resulting str instance.
         """
-        if not entities or not retrieval_context:
+        if (not entities and not query) or not retrieval_context:
             return retrieval_context
 
         correction_blocks = []
         found_patches = set()
 
-        for entity_id in entities:
-            if not entity_id:
+        for patch in self.get_patches_for_query(entity_ids=entities, query_text=query):
+            if patch.patch_id in found_patches:
                 continue
-            for patch in self.get_patches_for_entity(entity_id):
-                if patch.patch_id in found_patches:
-                    continue
-                # W18-04 FIX: Use is_serving_eligible instead of patch.approved
-                # This ensures patch is ACTIVE + has verified receipt + not revoked
-                if not is_serving_eligible(patch, tenant="default"):
-                    continue
-                found_patches.add(patch.patch_id)
-                block = (
-                    f"\n[CORRECTION - {patch.attribute}]\n"
-                    f"Entity: {patch.entity_id}\n"
-                    f"Corrected Value: {patch.corrected_value}\n"
-                    f"Original Value: {patch.canonical_value}\n"
-                    f"Confidence: {patch.confidence:.2f}\n"
-                    f"Approved: Yes\n"
-                    f"Source: {patch.provenance.get('source', 'Governance Review')}\n"
-                    f"Created: {patch.created_at}\n"
-                )
-                correction_blocks.append(block)
+            # W18-04 FIX: Use is_serving_eligible instead of patch.approved
+            # This ensures patch is ACTIVE + has verified receipt + not revoked
+            if not is_serving_eligible(patch, tenant="default"):
+                continue
+            found_patches.add(patch.patch_id)
+            orig_note = (
+                f"; replaces previous value {patch.canonical_value}"
+                if patch.canonical_value not in (None, "", "canonical", "None")
+                else ""
+            )
+            block = (
+                f"\n[CORRECTION PATCH APPLIED: {patch.attribute} = {patch.corrected_value} "
+                f"(supersedes prior context{orig_note})]\n"
+                f"[CORRECTION - {patch.attribute}]\n"
+                f"Entity: {patch.entity_id}\n"
+                f"Corrected Value: {patch.corrected_value}\n"
+                f"Original Value: {patch.canonical_value}\n"
+                f"Confidence: {patch.confidence:.2f}\n"
+                f"Approved: Yes\n"
+                f"Source: {patch.provenance.get('source', 'Governance Review')}\n"
+                f"Created: {patch.created_at}\n"
+            )
+            correction_blocks.append(block)
 
         if not correction_blocks:
             return retrieval_context
@@ -1102,16 +1198,30 @@ def get_correction_patch_layer() -> CorrectionPatchLayer:
                 import redis
                 from app.config import get_settings
                 settings = get_settings()
-                redis_host = getattr(settings, 'redis_host', 'localhost')
-                redis_port = getattr(settings, 'redis_port', 6379)
-                client = redis.Redis(
-                    host=redis_host,
-                    port=redis_port,
-                    db=0,
-                    decode_responses=True,
-                    socket_connect_timeout=0.2,
-                    socket_timeout=0.2
-                )
+                redis_url = getattr(settings, "redis_url", None) or os.getenv("REDIS_URL")
+                if redis_url:
+                    client = redis.from_url(
+                        redis_url,
+                        decode_responses=True,
+                        socket_connect_timeout=0.5,
+                        socket_timeout=0.5,
+                    )
+                else:
+                    redis_host = getattr(settings, "redis_host", None) or os.getenv("REDIS_HOST", "localhost")
+                    redis_port = int(getattr(settings, "redis_port", None) or os.getenv("REDIS_PORT", "6379"))
+                    redis_db = int(getattr(settings, "redis_db", 0) or os.getenv("REDIS_DB", "0"))
+                    redis_password = getattr(settings, "redis_password", None) or os.getenv("REDIS_PASSWORD")
+                    redis_ssl = bool(getattr(settings, "redis_ssl", False) or os.getenv("REDIS_SSL", "").lower() in ("1", "true", "yes"))
+                    client = redis.Redis(
+                        host=redis_host,
+                        port=redis_port,
+                        db=redis_db,
+                        password=redis_password,
+                        ssl=redis_ssl,
+                        decode_responses=True,
+                        socket_connect_timeout=0.2,
+                        socket_timeout=0.2,
+                    )
                 client.ping()
                 redis_client = client
                 logger.info("Connected to Redis for CorrectionPatchLayer")

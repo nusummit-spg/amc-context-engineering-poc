@@ -50,10 +50,12 @@ class MetricsEnricher:
             return "auto_compliance_issue", 0.90
 
         if quality_score is not None:
-            confidence = round(min(max(float(quality_score) / 10.0, 0.0), 1.0), 2)
-            if quality_score >= 8.0:
+            raw_score = float(quality_score)
+            score_10 = raw_score * 10.0 if raw_score <= 1.0 else raw_score
+            confidence = round(min(max(score_10 / 10.0, 0.0), 1.0), 2)
+            if score_10 >= 8.0:
                 return "auto_high_quality", confidence
-            elif quality_score >= 5.0:
+            elif score_10 >= 5.0:
                 return "auto_medium_quality", confidence
             else:
                 return "auto_low_quality", confidence

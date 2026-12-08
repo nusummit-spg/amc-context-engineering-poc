@@ -2,7 +2,7 @@
   "users": [
     {
       "username": "amc_admin",
-      "password_hash": "pbkdf2_sha256$260000$79d3e0cd9389421282aa812ca0d7ed64$ad0c944f2afbf6827f9eeab37b5f7a9bbe4d8954106460f56aab21368e89df96",
+      "password_hash": "pbkdf2_sha256$260000$a81235914ed6d3e08b98506fa27f6522$5b41d1a95b722f706f30695d1173f18ac45a9a23e20a95b06a59aca8102f3a9d",
       "display_name": "AMC Administrator",
       "full_name": "AMC Administrator",
       "role": "Compliance & Regulatory Officer",
@@ -11,76 +11,6 @@
       "avatar_initials": "AA",
       "status": "Active",
       "is_superuser": 1
-    },
-    {
-      "username": "compliance_officer",
-      "password_hash": "pbkdf2_sha256$260000$2578d6d3178ae6f4bc35e2c1761f340c$5d3b894e2e7561eb3ab83919309d0fd160c9f8e862fcccd04c076f472cf7d269",
-      "display_name": "Compliance Officer",
-      "role": "Compliance & Regulatory Officer",
-      "department": "Regulatory & Legal Compliance",
-      "email": "compliance@amc.com",
-      "avatar_initials": "CO",
-      "status": "Active"
-    },
-    {
-      "username": "sarah.compliance",
-      "password_hash": "pbkdf2_sha256$260000$3d78af4cb1125e434e6d86d4ae56fdd3$59c55715bd0ec6913be4e5853c6f9b0d5a2231d1a7ae8cab41dac2ea9556d5d4",
-      "display_name": "Sarah Kapoor",
-      "role": "Compliance & Regulatory Officer",
-      "department": "Regulatory & Legal Compliance",
-      "email": "s.kapoor@amc.com",
-      "avatar_initials": "SK",
-      "status": "Active"
-    },
-    {
-      "username": "vikram.pm",
-      "password_hash": "pbkdf2_sha256$260000$51d405e0e2c88268b38ce7859b7c5ee6$3953c7be97abce73d9a678eed29a44f7d3ea639c4f86ff46ea9cc59b707298f6",
-      "display_name": "Vikram Mehta",
-      "role": "Fund Manager / Portfolio Manager",
-      "department": "Equity Investment Management",
-      "email": "v.mehta@amc.com",
-      "avatar_initials": "VM",
-      "status": "Active"
-    },
-    {
-      "username": "ananya.esg",
-      "password_hash": "pbkdf2_sha256$260000$56482027e0506141701926c9189de0f2$c725e24e9dba660905d7904c00264bdccc9070e1211371ebec163ba02aa4faa5",
-      "display_name": "Ananya Sharma",
-      "role": "ESG & Sustainability Analyst",
-      "department": "Sustainable Investing & ESG",
-      "email": "a.sharma@amc.com",
-      "avatar_initials": "AS",
-      "status": "Active"
-    },
-    {
-      "username": "rahul.sales",
-      "password_hash": "pbkdf2_sha256$260000$6d8785869c39763269d19bce2aaae864$e829b721155e6e64e8198f7849edd3a77ea1e9d3be5621d208022076779e6b65",
-      "display_name": "Rahul Verma",
-      "role": "Sales & Distribution Manager",
-      "department": "Institutional & Retail Distribution",
-      "email": "r.verma@amc.com",
-      "avatar_initials": "RV",
-      "status": "Active"
-    },
-    {
-      "username": "priya.investor",
-      "password_hash": "pbkdf2_sha256$260000$ed2b4e9c709f83e1978791418d2a8084$6af329f11c176254ccf8b71d855153e35db69ca44a2478e89108b6c5011703fb",
-      "display_name": "Priya Nair",
-      "role": "Retail Investor / Public Client",
-      "department": "External Client Portal",
-      "email": "p.nair@public.com",
-      "avatar_initials": "PN",
-      "status": "Active"
-    },
-    {
-      "username": "admin",
-      "password_hash": "pbkdf2_sha256$260000$a061a34e26de04a6bbf94c85c6795220$fa4e95852f25d009dc2c446f37a9aade10aff868165b4072a80a995ad53f1e26",
-      "display_name": "Sarah Kapoor (Admin)",
-      "role": "Compliance & Regulatory Officer",
-      "department": "Regulatory & Legal Compliance",
-      "email": "admin@amc.com",
-      "avatar_initials": "AD",
-      "status": "Active"
     }
   ]
 }

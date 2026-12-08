@@ -82,6 +82,31 @@ class PatchGuardrailRewriter:
         updated, rewritten = self.enforce_patches(synth, norm_patches)
         return updated.answer, updated.compliance_note
 
+    @staticmethod
+    def _extract_numeric_core(val: str) -> Optional[str]:
+        """Extract canonical numeric string if value represents a scalar/percentage/currency figure."""
+        m = re.fullmatch(r"(?:₹|rs\.?\s*)?(\d+(?:,\d{3})*(?:\.\d+)?)\s*%?", (val or "").strip(), re.IGNORECASE)
+        return m.group(1) if m else None
+
+    @classmethod
+    def _build_value_pattern(cls, val: str, include_trailing_percent: bool = False) -> re.Pattern:
+        """Build boundary-aware regex matching numeric (including \\u202f/%) or textual values."""
+        num_core = cls._extract_numeric_core(val)
+        if num_core:
+            core_re = re.escape(num_core).replace(",", ",?")
+            suffix = r"(?:[\s\u00a0\u202f]*%)?" if include_trailing_percent else ""
+            if "." in num_core:
+                return re.compile(rf"(?<!\d){core_re}0*(?!\d){suffix}", re.IGNORECASE)
+            return re.compile(rf"(?<!\d){core_re}(?:\.0+)?(?!\.?\d){suffix}", re.IGNORECASE)
+        return re.compile(re.escape(val), re.IGNORECASE)
+
+    @classmethod
+    def _value_present(cls, val: str, text: str) -> bool:
+        """Check whether val appears in text without false numeric substring hits like '19' in '19.1'."""
+        if not val or not text:
+            return False
+        return bool(cls._build_value_pattern(val).search(text))
+
     def enforce_patches(
         self,
         synthesis: SynthesisOutput,
@@ -110,22 +135,22 @@ class PatchGuardrailRewriter:
             attr = (patch.get("attribute") or "").upper().strip()
             corrected_val = str(patch.get("corrected", patch.get("corrected_value", ""))).strip()
             orig_val = str(patch.get("original", patch.get("canonical_value", ""))).strip()
+            has_concrete_orig = bool(orig_val and orig_val.lower() not in ("canonical", "none", "<unknown>"))
 
             if not corrected_val:
                 continue
 
             # Check if answer already contains the corrected value
-            if corrected_val.lower() in answer.lower():
+            if self._value_present(corrected_val, answer):
                 continue
 
             # 1. Detect if the answer falsely claims the data is "not specified" or missing
             is_negative = any(re.search(pat, answer, re.IGNORECASE) for pat in NEGATIVE_INDICATORS)
 
-            # 2. Detect if answer echoes the rejected original value
-            echoes_rejected = bool(orig_val and (orig_val.lower() in answer.lower()))
+            # 2. Detect if answer echoes the rejected original value (handles \u202f, %, etc.)
+            echoes_rejected = bool(has_concrete_orig and self._value_present(orig_val, answer))
 
             if is_negative or echoes_rejected:
-                # GAP 2: Track intervention
                 rewrite_type = "negative_detection" if is_negative else "rejected_value_echo"
                 latency_ms = (time.perf_counter() - t_start) * 1000
                 metrics.record_guardrail_intervention(
@@ -139,27 +164,42 @@ class PatchGuardrailRewriter:
                     entity, attr, corrected_val, is_negative, echoes_rejected,
                 )
 
-                if echoes_rejected and orig_val:
-                    # Replace the rejected value with the corrected value
-                    pattern = re.compile(re.escape(orig_val), re.IGNORECASE)
+                if echoes_rejected and has_concrete_orig:
+                    # Replace rejected numeric/text value while preserving surrounding formatting like \u202f%
+                    include_pct = corrected_val.endswith("%")
+                    pattern = self._build_value_pattern(orig_val, include_trailing_percent=include_pct)
                     answer = pattern.sub(str(corrected_val), answer)
                     was_rewritten = True
                 elif is_negative:
-                    # Replace negative statements with definitive fact
                     replacement = f"{entity}'s {attr.lower()} is {corrected_val}."
-                    # If answer is short or mostly negative, replace cleanly
                     if len(answer.split()) < 25:
                         answer = replacement
                     else:
                         answer = f"{replacement} (Updated per verified regulatory filing)."
                     was_rewritten = True
+            else:
+                # Neither negative nor echoing exact orig_val, yet LLM answer omitted corrected_val
+                latency_ms = (time.perf_counter() - t_start) * 1000
+                metrics.record_guardrail_intervention(
+                    patch_id=patch.get("patch_id", "unknown"),
+                    rewrite_type="missing_corrected_value",
+                    latency_ms=latency_ms,
+                )
+                pct_suffix = "%" if (
+                    self._extract_numeric_core(corrected_val)
+                    and not corrected_val.endswith("%")
+                    and (attr in ("TER", "EXIT_LOAD", "RETURN", "OPERATING_MARGIN", "NET_PROFIT_MARGIN", "DIVIDEND_YIELD", "SALES_GROWTH") or "%" in orig_val)
+                ) else ""
+                attr_label = attr.replace("_", " ").title() if attr else "Fact"
+                answer = f"{answer.rstrip()}\n\n> **Verified Correction Applied ({attr_label}):** {corrected_val}{pct_suffix} (supersedes prior context)."
+                was_rewritten = True
 
-                # Update compliance note
-                audit_note = f"Audited & Verified via Repair Engine: {entity}.{attr} = {corrected_val}."
-                if synthesis.compliance_note:
-                    synthesis.compliance_note = f"{synthesis.compliance_note} | {audit_note}"
-                else:
-                    synthesis.compliance_note = audit_note
+            # Update compliance note
+            audit_note = f"Audited & Verified via Repair Engine: {entity}.{attr} = {corrected_val}."
+            if synthesis.compliance_note:
+                synthesis.compliance_note = f"{synthesis.compliance_note} | {audit_note}"
+            else:
+                synthesis.compliance_note = audit_note
 
         if was_rewritten:
             # Ensure proper citation marker if missing

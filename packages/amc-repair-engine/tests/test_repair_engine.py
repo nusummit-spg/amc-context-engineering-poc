@@ -77,3 +77,66 @@ async def test_tiered_evaluator():
     assert res_pass.verdict == "PASS"
 
     await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_governance_batch_auto_approve_enabled_strict_threshold_and_low_risk():
+    """When auto_approve_enabled=True, only confidence > 0.98, LOW risk, validated & audited patches activate."""
+    config = RepairConfig(auto_approve_enabled=True, auto_approve_confidence=0.98)
+    cache = MemoryCacheAdapter()
+    graph = MemoryGraphAdapter()
+    engine = RepairEngine(config=config, cache_adapter=cache, graph_adapter=graph)
+
+    valid_prov = {
+        "proposer_username": "reviewer_a",
+        "feedback_validation_status": "VALIDATED",
+        "confidence_audit": {"confidence_reliable": True},
+    }
+    p_ok = await engine.patch_layer.create_patch(
+        entity_id="INF846K01DP5",
+        attribute="TER",
+        corrected_value="0.82",
+        original_value="0.79",
+        confidence=0.99,
+        provenance=valid_prov,
+    )
+    p_boundary = await engine.patch_layer.create_patch(
+        entity_id="INF846K01DP5",
+        attribute="EXIT_LOAD",
+        corrected_value="1.02",
+        original_value="1.00",
+        confidence=0.98,
+        provenance=valid_prov,
+    )
+    p_high_risk = await engine.patch_layer.create_patch(
+        entity_id="INF846K01DP5",
+        attribute="NAV",
+        corrected_value="90.0",
+        original_value="50.0",
+        confidence=0.99,
+        provenance=valid_prov,
+    )
+    p_unvalidated = await engine.patch_layer.create_patch(
+        entity_id="INF846K01DP5",
+        attribute="AUM",
+        corrected_value="100.5",
+        original_value="100.0",
+        confidence=0.99,
+        provenance={"proposer_username": "reviewer_a", "feedback_validation_status": "PENDING_VALIDATION"},
+    )
+
+    report = await engine.governance.run_batch(dry_run=False)
+    assert report.approved == 1
+    assert report.promoted_to_graph == 1
+    assert report.needs_review == 3
+
+    stored_ok = await engine.patch_layer.get_patch(p_ok.patch_id)
+    stored_boundary = await engine.patch_layer.get_patch(p_boundary.patch_id)
+    stored_high = await engine.patch_layer.get_patch(p_high_risk.patch_id)
+    stored_unval = await engine.patch_layer.get_patch(p_unvalidated.patch_id)
+    assert stored_ok is not None and stored_ok.status == PatchStatus.ACTIVE and stored_ok.can_serve()
+    assert stored_boundary is not None and stored_boundary.status == PatchStatus.PENDING
+    assert stored_high is not None and stored_high.status == PatchStatus.PENDING
+    assert stored_unval is not None and stored_unval.status == PatchStatus.PENDING
+
+    await engine.close()

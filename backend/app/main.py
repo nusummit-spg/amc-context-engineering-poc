@@ -135,7 +135,9 @@ async def lifespan(app: FastAPI):
         try:
             store = query._store()
             store.retrieve("startup warmup", top_k_children=1, rerank=True)
-            logger.info("FAISS store + embedder + reranker warmed up at startup")
+            from app.feedback.dissatisfaction_detector import get_embedder as _warm_dissat_embedder
+            _warm_dissat_embedder()
+            logger.info("FAISS store + embedder + reranker + feedback embedder warmed up at startup")
         except Exception as exc:
             logger.warning("Could not warm up FAISS store at startup: %s", exc)
 

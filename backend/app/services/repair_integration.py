@@ -63,7 +63,8 @@ class RepairEngineIntegration:
     async def trigger_repair_engine(
         self,
         record: UnifiedEvaluationRecord,
-        db: Optional[Session] = None
+        db: Optional[Session] = None,
+        validation_result: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Trigger repair engine to create patches from unified evaluation record.
@@ -100,6 +101,18 @@ class RepairEngineIntegration:
         evidence = record.dissatisfaction_evidence_json or {}
         raw_claims = evidence.get("correction_claims", []) if isinstance(evidence, dict) else []
 
+        if validation_result is not None:
+            if not validation_result.get("is_valid"):
+                base_validation_status: Optional[str] = "FAILED"
+            elif validation_result.get("requires_human_review"):
+                base_validation_status = "REQUIRES_HUMAN_REVIEW"
+            else:
+                base_validation_status = "VALIDATED"
+        elif isinstance(evidence, dict) and evidence.get("feedback_validation_status"):
+            base_validation_status = evidence.get("feedback_validation_status")
+        else:
+            base_validation_status = None
+
         valid_claims = []
         for c in raw_claims:
             if isinstance(c, dict) and (c.get("attribute") or c.get("asserted_value") or c.get("entity_id")):
@@ -128,24 +141,50 @@ class RepairEngineIntegration:
                     from app.schemas.query_evidence_table import QueryEvidence
                     q_ev = db.query(QueryEvidence).filter(QueryEvidence.response_id == record.response_id).first()
                     if q_ev:
-                        if q_ev.assembled_context_json:
+                        if q_ev.query_text:
+                            try:
+                                from app.feedback import get_ner_pipeline, get_fund_name_matcher
+                                resolved = get_fund_name_matcher().resolve(q_ev.query_text)
+                                if resolved and not resolved.get("ambiguous"):
+                                    synth_entity = resolved.get("fund_name") or resolved.get("isin")
+                                if not synth_entity:
+                                    extracted_q = get_ner_pipeline()._extract_entities(q_ev.query_text)
+                                    if extracted_q:
+                                        synth_entity = extracted_q[0]
+                            except Exception:
+                                pass
+                        if not synth_entity and q_ev.assembled_context_json:
                             ctx = q_ev.assembled_context_json
                             if isinstance(ctx, dict):
                                 sources = ctx.get("sources") or ctx.get("chunks") or []
                                 if sources and isinstance(sources, list) and isinstance(sources[0], dict):
-                                    synth_entity = sources[0].get("document_title") or sources[0].get("document_id") or sources[0].get("entity_id")
-                            elif isinstance(ctx, list) and ctx and isinstance(ctx[0], dict):
-                                synth_entity = ctx[0].get("document_title") or ctx[0].get("document_id") or ctx[0].get("entity_id")
+                                    cand_doc = sources[0].get("entity_id") or sources[0].get("document_title") or sources[0].get("document_id")
+                                    if cand_doc and not str(cand_doc).startswith("mutual_fund_data_chunk_"):
+                                        synth_entity = cand_doc
                         if not synth_entity and q_ev.query_text:
                             synth_entity = "Thematic Fund" if "thematic" in q_ev.query_text.lower() else "AMC Scheme"
                 except Exception as q_err:
                     logger.debug("Could not fetch QueryEvidence for repair synthesis: %s", q_err)
 
+            if not (fb_notes and str(fb_notes).strip()):
+                logger.info(
+                    "Skipping synthetic correction patch for response %s: no correction feedback text provided",
+                    record.response_id,
+                )
+                return {
+                    "success": True,
+                    "response_id": record.response_id,
+                    "patches_created": [],
+                    "patches_failed": [],
+                    "errors": [],
+                    "skipped": "no_correction_text",
+                }
+
             if fb_cats:
                 synth_attr = f"{record.root_cause or 'compliance'}_{fb_cats[0]}"
 
             synth_entity = synth_entity or (record.root_cause.capitalize() if record.root_cause else "Compliance Entity")
-            synth_val = fb_notes or f"Flagged {record.root_cause or 'compliance'} repair: {', '.join(fb_cats) if fb_cats else 'triage'}"
+            synth_val = fb_notes
 
             valid_claims = [{
                 "entity_id": synth_entity,
@@ -153,7 +192,6 @@ class RepairEngineIntegration:
                 "attribute": synth_attr,
                 "asserted_value": synth_val,
                 "rejected_value": "canonical",
-                "confidence": float(record.adjudication_confidence or 0.85),
                 "source": "unified_repair_synthesizer"
             }]
 
@@ -175,7 +213,7 @@ class RepairEngineIntegration:
             "errors": []
         }
         
-        from app.api.routes.governance import assess_risk_level
+        from app.api.routes.governance import apply_auto_approval_to_patch, is_auto_approve_eligible
 
         # Resolve original feedback provenance (feedback_id, actor_id, query_text, tenant_id)
         fb_id = record.feedback_ref
@@ -207,11 +245,18 @@ class RepairEngineIntegration:
             except Exception as qe_lookup_err:
                 logger.debug("QueryEvidence provenance lookup notice: %s", qe_lookup_err)
 
+        settings = get_settings()
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             for idx, claim in enumerate(correction_claims, 1):
                 try:
-                    conf = float(claim.get("confidence") or record.adjudication_confidence or 0.75)
-                    claim["confidence"] = conf
+                    raw_claim_conf = claim.get("confidence")
+                    raw_adj_conf = getattr(record, "adjudication_confidence", None)
+                    if raw_claim_conf is not None:
+                        conf = float(raw_claim_conf)
+                    elif raw_adj_conf is not None:
+                        conf = float(raw_adj_conf)
+                    else:
+                        conf = 0.0
                     canonical_val = claim.get("rejected_value") or "canonical"
                     corrected_val = claim.get("asserted_value") or claim.get("rejected_value") or "repair_flagged"
 
@@ -224,6 +269,102 @@ class RepairEngineIntegration:
                     claim["entity_id"] = entity_str
                     claim["entity_name"] = entity_name_str
 
+                    # Phase 1.3: Cross-reference proposed correction against canonical Neo4j graph
+                    from app.validation.ground_truth_validator import cross_reference_canonical_graph
+
+                    cross_ref_result = await cross_reference_canonical_graph(
+                        entity_id=entity_str,
+                        attribute=attr_str,
+                        proposed_value=corrected_val,
+                        db=db,
+                    )
+                    claim["alignment_score"] = cross_ref_result["alignment_score"]
+                    claim["ground_truth_cross_ref"] = cross_ref_result
+                    gt_requires_review = False
+                    if not cross_ref_result["is_consistent"]:
+                        logger.warning(
+                            "GROUND_TRUTH_MISMATCH: entity=%s, attr=%s, alignment=%.2f",
+                            entity_str,
+                            attr_str,
+                            cross_ref_result["alignment_score"],
+                        )
+                        gt_requires_review = True
+                        claim["requires_human_review"] = True
+                        claim["review_reason"] = cross_ref_result["discrepancy_details"]
+                        conf = min(conf, 0.85)
+
+                    # Phase 3: Confidence score audit trail (fail closed on error)
+                    if getattr(settings, "confidence_audit_enabled", True):
+                        from app.validation.metrics import get_validation_metrics
+                        audit_metrics = get_validation_metrics()
+                        cap = float(getattr(settings, "confidence_unreliable_cap", 0.85))
+                        try:
+                            from app.validation.confidence_auditor import audit_confidence_score
+                            audit = audit_confidence_score(conf, claim, record)
+                            claim["confidence_audit"] = audit
+                            logger.info(
+                                "CONFIDENCE_AUDIT: response_id=%s confidence=%.3f source=%s reliable=%s reasons=%s",
+                                record.response_id,
+                                conf,
+                                audit["confidence_source"],
+                                audit["confidence_reliable"],
+                                ",".join(audit["reasons"]) or "-",
+                            )
+                            audit_metrics.record_confidence_audit(
+                                reliable=bool(audit["confidence_reliable"]),
+                                reasons=audit.get("reasons") or [],
+                            )
+                            if not audit["confidence_reliable"]:
+                                claim["requires_human_review"] = True
+                                conf = min(conf, cap)
+                        except Exception as audit_exc:
+                            logger.error(
+                                "CONFIDENCE_AUDIT_ERROR: response_id=%s error=%s",
+                                record.response_id,
+                                audit_exc,
+                            )
+                            from datetime import timezone as _tz
+                            claim["confidence_audit"] = {
+                                "confidence": conf,
+                                "confidence_source": "error",
+                                "contributing_factors": [],
+                                "confidence_reliable": False,
+                                "requires_human_review": True,
+                                "reasons": ["audit_error"],
+                                "audited_at": datetime.now(_tz.utc).isoformat(),
+                            }
+                            claim["requires_human_review"] = True
+                            conf = min(conf, cap)
+                            audit_metrics.record_confidence_audit(
+                                reliable=False,
+                                reasons=["audit_error"],
+                            )
+
+                    claim["confidence"] = conf
+
+                    if gt_requires_review or base_validation_status == "REQUIRES_HUMAN_REVIEW":
+                        claim_validation_status: Optional[str] = "REQUIRES_HUMAN_REVIEW"
+                    elif base_validation_status == "FAILED":
+                        claim_validation_status = "FAILED"
+                    else:
+                        claim_validation_status = base_validation_status
+
+                    entity_aliases = [entity_str, entity_name_str]
+                    for alias_list in (claim.get("entity_aliases"), claim.get("entity_candidates")):
+                        if isinstance(alias_list, list):
+                            entity_aliases.extend(str(a) for a in alias_list if a)
+                    if fb_query_text:
+                        try:
+                            from app.feedback import get_ner_pipeline
+                            entity_aliases.extend(get_ner_pipeline()._extract_entities(fb_query_text))
+                        except Exception:
+                            pass
+                    try:
+                        from app.api.routes.feedback import _filter_clean_entity_aliases
+                        dedup_aliases = _filter_clean_entity_aliases(entity_aliases, entity_str, entity_name_str)
+                    except Exception:
+                        dedup_aliases = list(dict.fromkeys(a.strip() for a in entity_aliases if a and str(a).strip()))
+
                     provenance_payload = {
                         "source": "unified_feedback_loop",
                         "response_id": record.response_id,
@@ -232,49 +373,106 @@ class RepairEngineIntegration:
                         "proposer_username": fb_actor_id or "system",
                         "proposer_id": fb_actor_id or "system",
                         "entity_name": entity_name_str,
+                        "entity_aliases": dedup_aliases,
                         "query_text": fb_query_text,
                         "extraction_method": claim.get("source", "unknown"),
                         "tenant_id": fb_tenant_id or "default",
+                        "ground_truth_cross_ref": cross_ref_result,
                     }
+                    if claim_validation_status is not None:
+                        provenance_payload["feedback_validation_status"] = claim_validation_status
+                    if validation_result and validation_result.get("validation_details") is not None:
+                        provenance_payload["validation_details"] = validation_result["validation_details"]
+                    if claim.get("confidence_audit") is not None:
+                        provenance_payload["confidence_audit"] = claim["confidence_audit"]
+                    if claim.get("requires_human_review"):
+                        provenance_payload["requires_human_review"] = True
+                        if claim.get("review_reason") is not None:
+                            provenance_payload["review_reason"] = claim.get("review_reason")
 
                     existing_p = p_layer.get_correction(entity_str, attr_str)
+                    if not existing_p:
+                        existing_p = next(
+                            (
+                                p for p in p_layer.get_all_patches()
+                                if not getattr(p, "approved", False)
+                                and isinstance(getattr(p, "provenance", None), dict)
+                                and p.provenance.get("response_id") == record.response_id
+                                and (p.attribute or "").lower() == attr_str.lower()
+                            ),
+                            None,
+                        )
                     if existing_p and (existing_p.corrected_value == corrected_val or (existing_p.provenance and existing_p.provenance.get("response_id") == record.response_id)):
-                        # Refresh provenance if the pre-registered patch had missing fields
-                        if existing_p.provenance is not None:
-                            for pk, pv in provenance_payload.items():
-                                if pv and not existing_p.provenance.get(pk):
-                                    existing_p.provenance[pk] = pv
+                        # Refresh provenance/confidence if the pre-registered patch had provisional values
+                        if existing_p.provenance is None:
+                            existing_p.provenance = {}
+                        for pk, pv in provenance_payload.items():
+                            if pk == "entity_aliases" and pv:
+                                prev_aliases = existing_p.provenance.get("entity_aliases") or []
+                                existing_p.provenance["entity_aliases"] = list(dict.fromkeys([*prev_aliases, *pv]))
+                            elif pk in (
+                                "feedback_validation_status",
+                                "requires_human_review",
+                                "review_reason",
+                                "ground_truth_cross_ref",
+                                "confidence_audit",
+                            ) and pv is not None:
+                                existing_p.provenance[pk] = pv
+                            elif pv and not existing_p.provenance.get(pk):
+                                existing_p.provenance[pk] = pv
+                        if claim.get("requires_human_review"):
+                            existing_p.confidence = min(float(getattr(existing_p, "confidence", conf) or conf), conf)
+                        elif conf > float(getattr(existing_p, "confidence", 0.0) or 0.0):
+                            existing_p.confidence = conf
+                        if not existing_p.provenance.get("_ms_synced"):
+                            sync_claim = {
+                                **claim,
+                                "entity_id": existing_p.entity_id,
+                                "entity_name": existing_p.provenance.get("entity_name") or entity_name_str,
+                                "attribute": existing_p.attribute,
+                                "rejected_value": existing_p.canonical_value,
+                                "asserted_value": existing_p.corrected_value,
+                                "confidence": existing_p.confidence,
+                            }
+                            sync_res = await self._create_patch_via_api(
+                                client=client,
+                                claim=sync_claim,
+                                response_id=record.response_id,
+                                approved=False,
+                                provenance=existing_p.provenance,
+                                patch_id=existing_p.patch_id,
+                            )
+                            if isinstance(sync_res, dict) and sync_res.get("patch_id"):
+                                existing_p.provenance["_ms_synced"] = True
+                        await p_layer._update_patch(existing_p.patch_id, existing_p)
+                        await self._sync_inprocess_engine(
+                            patch_id=existing_p.patch_id,
+                            entity_id=existing_p.entity_id,
+                            entity_name=entity_name_str,
+                            attribute=existing_p.attribute,
+                            canonical_value=existing_p.canonical_value,
+                            corrected_value=existing_p.corrected_value,
+                            confidence=existing_p.confidence,
+                            provenance=existing_p.provenance,
+                        )
                         log_step_info(logger, "PATCH_REUSED", "Step 2: Found matching patch %s for %s.%s; reusing without duplication", existing_p.patch_id, entity_str, attr_str)
                         result["patches_created"].append(existing_p.patch_id)
                         continue
-
-                    risk = assess_risk_level(conf, canonical_val, corrected_val)
-                    settings = get_settings()
-                    
-                    # G10-T01 / W1.1-11 / GOV-03 CONTAINMENT FIX:
-                    # Disable hands-free auto-approval for financial/regulatory changes.
-                    # Model confidence and risk assessment are SIGNALS, not authorization.
-                    # All canonical fact changes require explicit human approval via governance workflow.
-                    claim_is_auto_approved = False
-                    
-                    # Note: repair_auto_approve_enabled setting is deprecated for P0 security.
-                    # Future consideration: may enable auto-approval ONLY for non-authoritative
-                    # metadata (e.g., UI labels, synonyms) with explicit approved metric list.
-                    # Financial metrics (NAV, AAUM), regulatory rules, and scheme identities
-                    # MUST always require human four-eyes approval.
 
                     patch_response = await self._create_patch_via_api(
                         client=client,
                         claim=claim,
                         response_id=record.response_id,
-                        approved=claim_is_auto_approved,
+                        approved=False,
                         provenance=provenance_payload,
                     )
-                    
+                    if isinstance(patch_response, dict) and patch_response.get("patch_id"):
+                        provenance_payload["_ms_synced"] = True
+
                     patch_id = (patch_response.get("patch_id") if isinstance(patch_response, dict) else None) or f"patch_{uuid.uuid4().hex[:12]}"
                     result["patches_created"].append(patch_id)
                     try:
-                        from app.graph.correction_patch_layer import get_correction_patch_layer, CorrectionPatch
+                        from app.graph.correction_patch_layer import get_correction_patch_layer, CorrectionPatch, PatchStatus
                         from app.schemas.models import _now_iso
                         from dataclasses import asdict
                         p_layer = get_correction_patch_layer()
@@ -286,47 +484,40 @@ class RepairEngineIntegration:
                             corrected_value=corrected_val,
                             confidence=conf,
                             provenance=provenance_payload,
-                            approved=claim_is_auto_approved,
+                            status=PatchStatus.PENDING,
+                            approved=False,
                             created_at=_now_iso(),
-                            expires_at=None if claim_is_auto_approved else (datetime.utcnow() + timedelta(days=7)).isoformat() + "Z",
+                            expires_at=(datetime.utcnow() + timedelta(days=7)).isoformat() + "Z",
                         )
                         p_dict = p_obj.to_dict() if hasattr(p_obj, "to_dict") else asdict(p_obj)
-                        p_layer._mem_store[patch_id] = p_dict
-                        p_layer._mem_store[p_layer._key(patch_id)] = p_dict
-                        k = p_layer._make_key(p_obj.entity_id, p_obj.attribute)
-                        p_layer._mem_store[k] = p_dict
+                        with p_layer._lock:
+                            p_layer._mem_store[patch_id] = p_dict
+                            p_layer._mem_store[p_layer._key(patch_id)] = p_dict
+                            k = p_layer._make_key(p_obj.entity_id, p_obj.attribute)
+                            p_layer._mem_store[k] = p_dict
+                        p_layer._db_save(p_dict)
                     except Exception as p_sync_err:
                         logger.debug("Local patch store sync notice: %s", p_sync_err)
 
-                    # Also sync into the in-process amc_repair RepairEngine instance
-                    try:
-                        from app.adapters_config import get_repair_engine
-                        re_engine = get_repair_engine()
-                        existing_re = await re_engine.patch_layer.get_patch(patch_id)
-                        if not existing_re:
-                            await re_engine.add_correction(
-                                entity_id=entity_str,
-                                attribute=attr_str,
-                                canonical_value=canonical_val,
-                                corrected_value=corrected_val,
-                                confidence=conf,
-                                provenance=provenance_payload,
-                                approved=False,
-                                patch_id=patch_id,
-                                entity_name=entity_name_str,
-                            )
-                    except Exception as re_sync_err:
-                        logger.debug("In-process RepairEngine sync notice: %s", re_sync_err)
+                    await self._sync_inprocess_engine(
+                        patch_id=patch_id,
+                        entity_id=entity_str,
+                        entity_name=entity_name_str,
+                        attribute=attr_str,
+                        canonical_value=canonical_val,
+                        corrected_value=corrected_val,
+                        confidence=conf,
+                        provenance=provenance_payload,
+                    )
                     log_step_info(
                         logger,
                         "PATCH_CREATED",
-                        "Step 2b: Created correction patch %s (%d/%d): entity=%s, attribute=%s, auto_approved=%s",
+                        "Step 2b: Created correction patch %s (%d/%d): entity=%s, attribute=%s, status=PENDING",
                         patch_id,
                         idx,
                         len(correction_claims),
                         claim.get("entity_id", "?"),
                         claim.get("attribute", "?"),
-                        claim_is_auto_approved,
                     )
                 
                 except Exception as exc:
@@ -395,51 +586,143 @@ class RepairEngineIntegration:
             #     except Exception as v_exc:
             #         logger.debug("Option 3 synthetic chunk ingestion notice: %s", v_exc)
 
-            # G10-T01 / W1.1-11 / GOV-03 CONTAINMENT FIX:
-            # DISABLED: Hands-Free Auto-Approval
-            # 
-            # Previous behavior: High-confidence (>= 0.95) & LOW-risk patches were automatically
-            # promoted to canonical graph without human review.
-            # 
-            # Security rationale:
-            # - Model confidence is a SIGNAL, not proof of correctness
-            # - Financial metrics (NAV, AAUM), regulatory rules, scheme identities require
-            #   independent verification and four-eyes approval
-            # - Risk of incorrect auto-approved changes contaminating authoritative data
-            # 
-            # Current behavior:
-            # - ALL patches remain in PENDING status after creation
-            # - Governance workflow requires explicit human approval via /api/governance routes
-            # - Approver must be authenticated and distinct from proposer (four-eyes)
-            # - Only after approval and successful promotion do patches become ACTIVE
-            # 
-            # This block is retained for audit trail but functionally disabled.
-            # To re-enable auto-approval (NOT RECOMMENDED for production):
-            # 1. Obtain CTO written approval with specific low-risk metric whitelist
-            # 2. Set REPAIR_AUTO_APPROVE_ENABLED=true in config
-            # 3. Re-enable the if block below
-            # 4. Add comprehensive negative tests for financial metric protection
-            
-            # if False and getattr(settings, "repair_auto_approve_enabled", False):
-            #     # Auto-approval logic intentionally disabled
-            #     pass
+            # Hands-free auto-approval: strictly gated on repair_auto_approve_enabled,
+            # confidence > 0.95 (repair_confidence_threshold), and LOW risk.
+            settings = get_settings()
+            if getattr(settings, "repair_auto_approve_enabled", False):
+                from app.graph.correction_patch_layer import get_correction_patch_layer
+                p_layer = get_correction_patch_layer()
+                for patch_id, claim in zip(result["patches_created"], correction_claims):
+                    try:
+                        patch_obj = p_layer.get_patch_by_id(patch_id)
+                        if not patch_obj:
+                            continue
+                        if claim.get("confidence") is not None:
+                            conf = float(claim["confidence"])
+                        elif getattr(patch_obj, "confidence", None) is not None:
+                            conf = float(patch_obj.confidence)
+                        else:
+                            conf = float(getattr(record, "adjudication_confidence", None) or 0.0)
+                        canonical_val = claim.get("rejected_value") or patch_obj.canonical_value or "canonical"
+                        corrected_val = claim.get("asserted_value") or claim.get("rejected_value") or patch_obj.corrected_value or "repair_flagged"
+                        eligible, risk, gate_details = is_auto_approve_eligible(
+                            conf,
+                            canonical_val,
+                            corrected_val,
+                            threshold=getattr(settings, "repair_confidence_threshold", 0.95),
+                            source=claim.get("source"),
+                            provenance=patch_obj.provenance,
+                        )
+                        if not eligible:
+                            logger.info(
+                                "AUTO_APPROVAL_BLOCKED: patch_id=%s, reasons=%s",
+                                patch_id,
+                                gate_details["rejection_reasons"],
+                            )
+                            try:
+                                from app.validation.metrics import get_validation_metrics
+                                get_validation_metrics().record_auto_approval_blocked(
+                                    gate_details["rejection_reasons"]
+                                )
+                            except Exception:
+                                pass
+                            result.setdefault("auto_approval_blocked_reasons", {})[patch_id] = gate_details["rejection_reasons"]
+                            continue
+                        outcome = await apply_auto_approval_to_patch(
+                            p_layer,
+                            patch_obj,
+                            actor="hands_free_auto_repair",
+                            receipt_mode="hands_free_auto_approval",
+                            repair_service_url=self.repair_service_url,
+                        )
+                        if outcome.get("approved"):
+                            result.setdefault("auto_approved", []).append(patch_id)
+                            log_step_info(
+                                logger,
+                                "HANDS_FREE_AUTO_APPROVE",
+                                "Step 5: Auto-approved low-risk patch %s (confidence=%.2f, risk=%s, activated=%s)",
+                                patch_id,
+                                conf,
+                                risk,
+                                outcome.get("activated", False),
+                            )
+                            if outcome.get("activated"):
+                                result.setdefault("auto_activated", []).append(patch_id)
+                        else:
+                            block_reason = outcome.get("reason") or "auto_approval_blocked"
+                            logger.info(
+                                "AUTO_APPROVAL_BLOCKED: patch_id=%s, reason=%s",
+                                patch_id,
+                                block_reason,
+                            )
+                            result.setdefault("auto_approval_blocked_reasons", {})[patch_id] = [block_reason]
+                    except Exception as auto_exc:
+                        logger.warning("Hands-free auto-approval notice for %s: %s", patch_id, auto_exc)
 
-        is_auto_approved = False  # W1.1-11: Always false; no automatic approval
+        patches_total = len(result.get("patches_created") or [])
+        is_auto_approved = bool(result.get("auto_approved")) and (
+            patches_total == 0 or len(result.get("auto_approved", [])) >= patches_total
+        )
+        is_auto_activated = bool(result.get("auto_activated")) and (
+            patches_total == 0 or len(result.get("auto_activated", [])) >= patches_total
+        )
 
         if db and (result.get("patches_created") or record.repair):
             try:
                 from app.services.repair_proposal_service import RepairProposalService
+                from app.schemas.models import LifecycleStatus, _now_iso
+                from app.graph.correction_patch_layer import get_correction_patch_layer
+
+                proposal_conf_override = None
+                try:
+                    p_layer_for_prop = get_correction_patch_layer()
+                    patch_confs = []
+                    for created_pid in (result.get("patches_created") or []):
+                        p_item = p_layer_for_prop.get_patch_by_id(created_pid)
+                        if p_item and getattr(p_item, "confidence", None) is not None:
+                            patch_confs.append(float(p_item.confidence))
+                    if patch_confs:
+                        proposal_conf_override = min(patch_confs)
+                except Exception:
+                    pass
+                if proposal_conf_override is None and isinstance(feedback_validation_result, dict):
+                    if feedback_validation_result.get("status") != "VALIDATED":
+                        proposal_conf_override = float(
+                            getattr(get_settings(), "confidence_unreliable_cap", 0.85)
+                        )
+
                 proposal_svc = RepairProposalService()
-                # W1.1-11: is_approved=False always; human approval required
-                proposal = proposal_svc.create_proposal_from_record(record, db, is_approved=False)
+                proposal = proposal_svc.create_proposal_from_record(
+                    record,
+                    db,
+                    is_approved=is_auto_approved,
+                    override_confidence=proposal_conf_override,
+                )
+                if is_auto_activated and proposal.status == "approved":
+                    proposal.status = "applied"
+                    proposal.applied_at = _now_iso()
+                    db.commit()
                 result["proposal_id"] = proposal.proposal_id
-                log_step_info(logger, "PROPOSAL_CREATED", "Step 6: Created repair proposal %s (status=PENDING, requires human approval)", proposal.proposal_id)
+                log_step_info(
+                    logger,
+                    "PROPOSAL_CREATED",
+                    "Step 6: Created repair proposal %s (status=%s, auto_approved=%s)",
+                    proposal.proposal_id,
+                    proposal.status,
+                    is_auto_approved,
+                )
             except Exception as prop_exc:
                 logger.debug("Repair proposal creation notice: %s", prop_exc)
 
-            # W1.1-11: Never auto-resolve records; require governance approval workflow
-            # Unified records remain in their adjudicated state until proposal is approved,
-            # applied, and verified.
+            if is_auto_activated:
+                try:
+                    from app.schemas.models import LifecycleStatus, _now_iso
+                    record.lifecycle_status = LifecycleStatus.RESOLVED
+                    record.updated_at = _now_iso()
+                    db.commit()
+                    log_step_info(logger, "UNIFIED_RECORD_RESOLVED", "Step 7: Marked Unified Evaluation Record %s as resolved", record.response_id)
+                except Exception as rec_exc:
+                    logger.debug("Unified record status update notice: %s", rec_exc)
 
             # Link repair outcome back to FeedbackIssue so frontend reflects the new status
             try:
@@ -461,7 +744,7 @@ class RepairEngineIntegration:
                             else result.get("proposal_id")
                         )
                         linkage_svc = RepairLinkageService()
-                        if is_auto_approved:
+                        if is_auto_activated:
                             linkage_svc.transition_issue_status(
                                 db=db,
                                 issue_id=issue.issue_id,
@@ -511,6 +794,38 @@ class RepairEngineIntegration:
 
         return result
     
+    async def _sync_inprocess_engine(
+        self,
+        *,
+        patch_id: str,
+        entity_id: str,
+        entity_name: Optional[str],
+        attribute: str,
+        canonical_value: Any,
+        corrected_value: Any,
+        confidence: float,
+        provenance: Optional[Dict[str, Any]],
+    ) -> None:
+        """Ensure patch exists in the in-process amc_repair RepairEngine instance."""
+        try:
+            from app.adapters_config import get_repair_engine
+            re_engine = get_repair_engine()
+            existing_re = await re_engine.patch_layer.get_patch(patch_id)
+            if not existing_re:
+                await re_engine.add_correction(
+                    entity_id=entity_id,
+                    attribute=attribute,
+                    canonical_value=canonical_value,
+                    corrected_value=corrected_value,
+                    confidence=confidence,
+                    provenance=provenance or {},
+                    approved=False,
+                    patch_id=patch_id,
+                    entity_name=entity_name,
+                )
+        except Exception as re_sync_err:
+            logger.debug("In-process RepairEngine sync notice: %s", re_sync_err)
+
     async def _create_patch_via_api(
         self,
         client: httpx.AsyncClient,
@@ -518,6 +833,7 @@ class RepairEngineIntegration:
         response_id: str,
         approved: bool = False,
         provenance: Optional[Dict[str, Any]] = None,
+        patch_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Create a single patch via HTTP API.
@@ -527,6 +843,8 @@ class RepairEngineIntegration:
             claim: Correction claim from evidence
             response_id: Source response ID
             approved: Whether patch is pre-approved
+            provenance: Optional patch provenance metadata
+            patch_id: Optional explicit patch ID to preserve across stores
         
         Returns:
             API response dict or None on failure
@@ -540,6 +858,7 @@ class RepairEngineIntegration:
             "extraction_method": claim.get("source", "unknown"),
             **(provenance or {}),
         }
+        prov.pop("_ms_synced", None)
         payload = {
             "entity_id": claim.get("entity_id") or claim.get("entity_name") or "unknown_entity",
             "entity_name": claim.get("entity_name") or claim.get("entity_id"),
@@ -550,6 +869,8 @@ class RepairEngineIntegration:
             "provenance": prov,
             "approved": approved
         }
+        if patch_id:
+            payload["patch_id"] = patch_id
         
         try:
             logger.debug(
@@ -641,11 +962,13 @@ class RepairEngineIntegration:
         try:
             url = f"{self.repair_service_url}/api/governance/run-batch"
             payload = {"auto_approve_threshold": auto_approve_threshold}
-            
+            from app.services.repair_service_auth import build_repair_user_headers
+            headers = build_repair_user_headers("auto_governance_batch", roles=["admin"])
+
             async with httpx.AsyncClient(timeout=60.0) as client:
                 log_step_info(logger, "GOVERNANCE_START", "Starting governance batch with threshold=%.2f", auto_approve_threshold)
-                
-                response = await client.post(url, json=payload)
+
+                response = await client.post(url, json=payload, headers=headers)
                 
                 if response.status_code == 200:
                     result = response.json()
@@ -679,8 +1002,10 @@ class RepairEngineIntegration:
             return False
         try:
             url = f"{self.repair_service_url}/api/governance/promote/{patch_id}"
+            from app.services.repair_service_auth import build_repair_user_headers
+            headers = build_repair_user_headers("hands_free_auto_repair", roles=["admin", "reviewer"])
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                res = await client.post(url)
+                res = await client.post(url, headers=headers)
                 return res.status_code == 200
         except Exception as exc:
             log_step_warning(logger, "PROMOTE_PATCH_WARN", "Error calling promote_patch on repair engine: %s", exc)
@@ -730,8 +1055,62 @@ async def trigger_repair_on_feedback(
     if not record.repair:
         logger.debug("Record doesn't require repair, skipping")
         return {"success": False, "reason": "repair_not_flagged"}
-    
+
     integration = get_repair_integration()
-    result = await integration.trigger_repair_engine(record, db)
-    
+
+    # Phase 1.1: Validate feedback correctness before triggering repair engine
+    from app.validation.feedback_validator import validate_feedback_correctness
+
+    validation_result = await validate_feedback_correctness(record=record, db=db)
+
+    if not validation_result["is_valid"]:
+        logger.warning(
+            "FEEDBACK_VALIDATION_FAILED: response_id=%s, reason=%s",
+            record.response_id,
+            validation_result.get("rejection_reason"),
+        )
+        # Ensure any pre-registered provisional patch for this response carries FAILED provenance
+        try:
+            from app.graph.correction_patch_layer import get_correction_patch_layer
+
+            p_layer = get_correction_patch_layer()
+            for p in p_layer.get_all_patches():
+                if (
+                    not getattr(p, "approved", False)
+                    and isinstance(getattr(p, "provenance", None), dict)
+                    and p.provenance.get("response_id") == record.response_id
+                ):
+                    p.provenance["feedback_validation_status"] = "FAILED"
+                    p.provenance["rejection_reason"] = validation_result.get("rejection_reason")
+                    p.provenance["validation_details"] = validation_result.get("validation_details")
+                    await p_layer._update_patch(p.patch_id, p)
+        except Exception as prov_err:
+            logger.debug("Could not propagate FAILED status to provisional patch: %s", prov_err)
+
+        return {
+            "success": False,
+            "reason": "feedback_validation_failed",
+            "details": validation_result,
+        }
+
+    if validation_result["requires_human_review"]:
+        logger.info(
+            "FEEDBACK_REQUIRES_HUMAN_REVIEW: response_id=%s, reason=%s",
+            record.response_id,
+            validation_result.get("review_reason"),
+        )
+        result = await integration.trigger_repair_engine(
+            record,
+            db,
+            validation_result=validation_result,
+        )
+        result["auto_approval_blocked"] = True
+        result["review_required_reason"] = validation_result.get("review_reason")
+        return result
+
+    result = await integration.trigger_repair_engine(
+        record,
+        db,
+        validation_result=validation_result,
+    )
     return result

@@ -44,9 +44,9 @@ spacy>=3.8.16                    # NER Layer A (blank pipeline)
 easyocr>=1.7                 # PDF image OCR (index-time only)
 pillow>=10.0
 python-dotenv>=1.0
-numpy>=1.26.4
+numpy==2.0.0
 pandas>=2.2
-scikit-learn==1.4.2
+scikit-learn==1.5.0
 rapidfuzz>=3.0
 vaderSentiment==3.3.1
 pyarrow==26.0.1
@@ -83,7 +83,7 @@ apscheduler>=3.10.4
 truststore==0.10.4
 
 # --- Human feedback loop ---
-amc-feedback-loop@git+https://github.com/nusummit-spg/human-feedback-loop@v0.1.7
+amc-feedback-loop@git+https://github.com/nusummit-spg/human-feedback-loop@v0.1.8
 
 # --- Phase 2: Modular Packages ──────────────────────────────────
 # Install from local packages during development

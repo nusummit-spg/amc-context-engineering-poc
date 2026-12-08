@@ -6,6 +6,7 @@ Wave 1.3 Batch B (B01): State Machine Implementation
 - Validates state transitions
 - Enforces can_serve() for active patches only
 """
+import re
 import uuid
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
@@ -117,11 +118,10 @@ class CorrectionPatchLayer:
         log_step_info(
             logger,
             "PATCH_LAYER_CREATE",
-            "Created patch %s in PENDING status (entity=%s.%s, val=%s)",
+            "Created patch %s in PENDING status (entity=%s.%s)",
             patch_id,
             entity_id,
             attribute,
-            corrected_value,
         )
         return patch
 
@@ -312,24 +312,87 @@ class CorrectionPatchLayer:
                     approved.append(CorrectionPatch(**data))
         return approved
 
+    _ENTITY_WRAPPER_TOKENS = frozenset({
+        "fund", "scheme", "etf", "plan", "company", "co", "ltd", "limited",
+        "inc", "corp", "corporation", "services", "service", "pvt", "private",
+        "the", "of", "and", "option", "growth", "direct", "regular", "idcw",
+        "dividend", "payout", "reinvestment", "series", "class",
+    })
+
     @staticmethod
-    def _entity_matches(target: str, p_eid: str, p_ename: str = "") -> bool:
-        """Case-insensitive entity matching against entity_id and entity_name."""
-        if not target:
-            return True
-        for candidate in (p_eid, p_ename):
-            c = (candidate or "").strip().lower()
-            if c and (c == target or target in c or c in target):
+    def _normalize_query_text(text: Optional[str]) -> str:
+        """Normalize query text for resilient patch provenance comparison."""
+        return " ".join(re.sub(r"[^\w\s]|_", " ", (text or "").lower()).split())
+
+    @classmethod
+    def _core_entity_tokens(cls, text: Optional[str]) -> set[str]:
+        """Extract distinctive core tokens after canonicalizing wrappers and AMC abbreviations."""
+        norm = re.sub(r"\basset\s+management\b", "amc", (text or "").lower())
+        words = re.sub(r"[^\w\s]|_", " ", norm).split()
+        return {w for w in words if w and w not in cls._ENTITY_WRAPPER_TOKENS}
+
+    @classmethod
+    def _entity_matches(
+        cls,
+        target: str,
+        p_eid: str,
+        p_ename: str = "",
+        provenance: Optional[Dict[str, Any]] = None,
+        query_text: Optional[str] = None,
+        allow_empty: bool = True,
+    ) -> bool:
+        """Case-insensitive matching across entity_id, aliases, core tokens, and query_text."""
+        prov = provenance if isinstance(provenance, dict) else {}
+        if query_text and prov.get("query_text"):
+            if cls._normalize_query_text(query_text) == cls._normalize_query_text(str(prov.get("query_text"))):
                 return True
+
+        t_low = (target or "").strip().lower()
+        if not t_low:
+            return allow_empty and not query_text
+
+        aliases = prov.get("entity_aliases") or []
+        primary_names = {(p_eid or "").strip().lower(), (p_ename or "").strip().lower()}
+        candidates = [p_eid, p_ename, *(str(a) for a in aliases if a)]
+        t_core = cls._core_entity_tokens(t_low)
+        _bad_alias = {
+            "the", "a", "an", "of", "and", "icici", "hdfc", "kotak", "sbi", "axis",
+            "uti", "tata", "nippon", "dsp", "absl", "mirae", "mid cap fund",
+            "large cap fund", "small cap fund", "growth plan", "direct plan", "regular plan",
+        }
+        if t_low.startswith("mutual_fund_data_chunk_") or t_low.endswith((".csv", ".txt", ".pdf")):
+            if not (p_eid or "").strip().lower().startswith("mutual_fund_data_chunk_"):
+                return False
+
+        for candidate in candidates:
+            c = (candidate or "").strip().lower()
+            if not c:
+                continue
+            if c not in primary_names and (c in _bad_alias or c.startswith("mutual_fund_data_chunk_") or c.endswith((".csv", ".txt", ".pdf"))):
+                continue
+            if c == t_low:
+                return True
+            c_core = cls._core_entity_tokens(c)
+            if t_core and c_core:
+                if t_core == c_core:
+                    return True
+                if (c in primary_names or len(c_core) >= 2) and len(c_core) >= 2 and len(t_core) >= 2:
+                    if (t_core < c_core or c_core < t_core) and abs(len(t_core) - len(c_core)) <= 1:
+                        return True
         return False
 
-    async def get_active_patches(self, entity_id: Optional[str] = None) -> List[CorrectionPatch]:
+    async def get_active_patches(
+        self,
+        entity_id: Optional[str] = None,
+        query_text: Optional[str] = None,
+    ) -> List[CorrectionPatch]:
         """Retrieve ACTIVE patches that can serve in answers.
         
         B01: Only returns patches where can_serve() is True (ACTIVE + verified + receipt).
 
         Args:
             entity_id (Optional[str]): Unique identifier of the entity.
+            query_text (Optional[str]): Optional user query text for query-level matching.
 
         Returns:
             List[CorrectionPatch]: List of resulting items or records.
@@ -349,43 +412,66 @@ class CorrectionPatchLayer:
                 
                 # Entity matching
                 p_ename = p.entity_name or (p.provenance.get("entity_name") if isinstance(p.provenance, dict) else "") or ""
-                if self._entity_matches(target, p.entity_id or "", p_ename):
+                if self._entity_matches(
+                    target,
+                    p.entity_id or "",
+                    p_ename,
+                    provenance=p.provenance,
+                    query_text=query_text,
+                    allow_empty=(not target and not query_text),
+                ):
                     active.append(p)
         
         return active
 
-    async def get_patches_for_entity(self, entity_id: str) -> List[CorrectionPatch]:
-        """Get all patches (active or for entity) for a given entity ID.
+    async def get_patches_for_entity(
+        self,
+        entity_id: str,
+        query_text: Optional[str] = None,
+    ) -> List[CorrectionPatch]:
+        """Get all patches (active or for entity) for a given entity ID or query text.
 
         Args:
             entity_id (str): Unique identifier of the entity.
+            query_text (Optional[str]): Optional user query text for query-level matching.
 
         Returns:
             List[CorrectionPatch]: List of resulting items or records.
         """
+        target = entity_id.strip().lower() if entity_id else ""
+        if not target and not (query_text and query_text.strip()):
+            return []
         keys = await self.cache.get_keys_by_pattern(f"{self._prefix}*")
         matches: List[CorrectionPatch] = []
-        target = entity_id.strip().lower() if entity_id else ""
         for k in keys:
             data = await self.cache.get(k)
             if data:
                 e_id = (data.get("entity_id") or "").strip()
                 prov = data.get("provenance") or {}
                 e_name = (data.get("entity_name") or (prov.get("entity_name") if isinstance(prov, dict) else "") or "").strip()
-                if self._entity_matches(target, e_id, e_name):
+                if self._entity_matches(
+                    target,
+                    e_id,
+                    e_name,
+                    provenance=prov,
+                    query_text=query_text,
+                    allow_empty=False,
+                ):
                     matches.append(CorrectionPatch(**data))
         return matches
 
     async def apply_patches_to_context(
         self,
         entities: List[str],
-        retrieval_context: str
+        retrieval_context: str,
+        query_text: Optional[str] = None,
     ) -> str:
         """Injects verified active correction patches into retrieved text context.
 
         Args:
             entities (List[str]): List of entity identifiers or objects.
             retrieval_context (str): The retrieval context.
+            query_text (Optional[str]): Optional user query text for query-level matching.
 
         Returns:
             str: Resulting str instance.
@@ -393,13 +479,20 @@ class CorrectionPatchLayer:
         modified_context = retrieval_context
         seen_patch_ids = set()
         applied_count = 0
-        for eid in entities:
-            patches = await self.get_active_patches(entity_id=eid)
+        lookup_entities = [e for e in (entities or []) if e] or ([""] if query_text else [])
+        for eid in lookup_entities:
+            patches = await self.get_active_patches(entity_id=eid or None, query_text=query_text)
             for p in patches:
                 if p.patch_id in seen_patch_ids:
                     continue
                 seen_patch_ids.add(p.patch_id)
-                notice = f"\n[CORRECTION PATCH APPLIED: {p.attribute} = {p.corrected_value} (supersedes prior context)]\n"
+                orig = p.canonical_value if p.canonical_value is not None else p.original_value
+                orig_note = (
+                    f"; replaces previous value {orig}"
+                    if orig not in (None, "", "canonical", "None")
+                    else ""
+                )
+                notice = f"\n[CORRECTION PATCH APPLIED: {p.attribute} = {p.corrected_value} (supersedes prior context{orig_note})]\n"
                 modified_context = notice + modified_context
                 applied_count += 1
         if applied_count > 0:

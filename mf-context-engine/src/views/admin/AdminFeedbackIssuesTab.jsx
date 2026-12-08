@@ -718,6 +718,8 @@ export default function AdminFeedbackIssuesTab() {
                       color: "var(--color-navy-900)",
                       fontSize: "13px",
                       lineHeight: 1.5,
+                      overflowWrap: "anywhere",
+                      wordBreak: "break-word",
                     }}
                   >
                     "{inspectingIssue.canonical_query_text}"

@@ -74,19 +74,23 @@ class RepairServiceClient(ServiceClient):
     
     async def get_patches_for_entities(
         self,
-        entity_ids: List[str]
+        entity_ids: List[str],
+        query: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Get all patches for specified entities.
+        """Get all patches for specified entities and optional query text.
 
         Used during query orchestration to apply corrections.
 
         Args:
             entity_ids (List[str]): Collection or list of entity ids.
+            query (Optional[str]): Optional user query text for query-level patch matching.
 
         Returns:
             List[Dict[str, Any]]: List of resulting items or records.
         """
-        params = {"entity_ids": ",".join(entity_ids)}
+        params: Dict[str, Any] = {"entity_ids": ",".join(entity_ids)}
+        if query:
+            params["query"] = query
         response = await self.get(
             "/api/patches/for-entities",
             params=params,
@@ -167,6 +171,11 @@ class RepairServiceClient(ServiceClient):
         if auto_approve_threshold:
             payload["auto_approve_threshold"] = auto_approve_threshold
         
+        from .repair_service_auth import build_repair_user_headers
         logger.info("Triggering governance batch")
         
-        return await self.post("/api/governance/run-batch", payload)
+        return await self.post(
+            "/api/governance/run-batch",
+            payload,
+            headers=build_repair_user_headers("auto_governance_batch", roles=["admin"]),
+        )

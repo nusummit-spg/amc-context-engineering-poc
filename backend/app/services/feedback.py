@@ -184,8 +184,32 @@ def trigger_feedback_loop(
             except Exception as fb_sync_err:
                 logger.debug("ResponseFeedback reverse reference sync notice: %s", fb_sync_err)
             
+            # Guard against idle/satisfied passive timer expirations or positive feedback generating bogus repairs
+            should_run_repair = bool(process_repair and record.repair)
+            if should_run_repair:
+                try:
+                    from app.schemas.response_feedback_table import ResponseFeedback as _RF
+                    fb_check = local_db.query(_RF).filter(_RF.feedback_id == feedback_id).first()
+                    if fb_check:
+                        raw_cats = fb_check.selected_categories or []
+                        has_cats = bool(raw_cats) if isinstance(raw_cats, list) else str(raw_cats).strip() not in ("", "[]", "null")
+                        fb_txt = (fb_check.feedback_text or "").strip()
+                        if source == "passive" and not has_cats and not fb_txt:
+                            logger.info(
+                                "Skipping repair trigger for passive timer expiration %s (no human feedback or categories)",
+                                feedback_id,
+                            )
+                            should_run_repair = False
+                        elif not has_cats and fb_txt:
+                            from app.api.routes.feedback import _is_positive_feedback_text
+                            if _is_positive_feedback_text(fb_txt):
+                                logger.info("Skipping repair trigger for positive feedback %s", feedback_id)
+                                should_run_repair = False
+                except Exception as chk_exc:
+                    logger.debug("Repair trigger pre-check notice: %s", chk_exc)
+
             # NEW: If repair is flagged, trigger repair engine microservice
-            if process_repair and record.repair:
+            if should_run_repair:
                 log_step_info(
                     logger,
                     "REPAIR_FLAGGED",
@@ -204,10 +228,18 @@ def trigger_feedback_loop(
                         loop = None
 
                     if loop and loop.is_running():
-                        # Schedule on existing loop with error logging to prevent nested loop / threadpool deadlock
+                        # Schedule on existing loop with a dedicated managed SessionLocal
                         from app.core.async_utils import create_task_with_logging
+
+                        async def _run_repair_with_db():
+                            bg_db = SessionLocal()
+                            try:
+                                return await trigger_repair_on_feedback(record, db=bg_db)
+                            finally:
+                                bg_db.close()
+
                         create_task_with_logging(
-                            trigger_repair_on_feedback(record, db=local_db),
+                            _run_repair_with_db(),
                             task_name=f"trigger_repair_{response_id}",
                             custom_logger=logger,
                         )

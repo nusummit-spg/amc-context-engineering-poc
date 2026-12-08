@@ -54,6 +54,7 @@ class CorrectionProposal(BaseModel):
     expires_at: Optional[str] = None
     feedback_count: int = 1
     risk_level: str = "LOW"  # LOW, MEDIUM, HIGH
+    auto_approve_eligible: bool = False
 
 
 class ApproveRejectIn(BaseModel):
@@ -69,7 +70,7 @@ class BatchApprovalIn(BaseModel):
 
 def assess_risk_level(confidence: float, current_val: Any, proposed_val: Any) -> str:
     """Assess regulatory and data risk of a proposed fact change:
-      - HIGH: low confidence (< 0.70) OR > 20% relative numeric delta
+      - HIGH: low confidence (< 0.70), missing/placeholder value, OR > 20% relative numeric delta
       - MEDIUM: moderate confidence (0.70 - 0.85) OR 10-20% relative delta
       - LOW: high confidence (>= 0.85) AND <= 10% relative delta
 
@@ -83,20 +84,395 @@ def assess_risk_level(confidence: float, current_val: Any, proposed_val: Any) ->
     """
     if confidence < 0.70:
         return "HIGH"
+    pval_str = "" if proposed_val is None else str(proposed_val).strip()
+    if pval_str in ("", "repair_flagged") or pval_str.startswith(("Flagged ", "Pending repair")):
+        return "HIGH"
 
     try:
-        clean_c = float(str(current_val).replace("%", "").replace("₹", "").replace("Rs", "").strip())
-        clean_p = float(str(proposed_val).replace("%", "").replace("₹", "").replace("Rs", "").strip())
-        if clean_c > 0:
-            rel_change = abs(clean_p - clean_c) / clean_c
+        clean_c = float(str(current_val).replace("%", "").replace("₹", "").replace("Rs", "").replace(",", "").strip())
+        clean_p = float(str(proposed_val).replace("%", "").replace("₹", "").replace("Rs", "").replace(",", "").strip())
+        if clean_c != 0:
+            rel_change = abs(clean_p - clean_c) / abs(clean_c)
             if rel_change > 0.20:
                 return "HIGH"
             if rel_change > 0.10:
                 return "MEDIUM"
+        elif clean_p != 0:
+            return "HIGH"
     except Exception:
         pass
 
     return "LOW" if confidence >= 0.85 else "MEDIUM"
+
+
+def is_auto_approve_eligible(
+    confidence: float,
+    current_val: Any,
+    proposed_val: Any,
+    *,
+    threshold: Optional[float] = None,
+    source: Optional[str] = None,
+    provenance: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, str, Dict[str, Any]]:
+    """Determine if a feedback repair meets strict auto-approval gates.
+
+    Requires repair_auto_approve_enabled=True, confidence strictly > max(0.95, threshold),
+    LOW risk, a concrete non-placeholder non-synthetic value, and
+    provenance["feedback_validation_status"] == "VALIDATED".
+    """
+    from app.config import get_settings
+
+    settings = get_settings()
+    risk = assess_risk_level(confidence, current_val, proposed_val)
+    rejection_reasons: List[str] = []
+
+    if not getattr(settings, "repair_auto_approve_enabled", False):
+        rejection_reasons.append("auto_approval_disabled")
+
+    floor = float(getattr(settings, "repair_confidence_threshold", 0.95))
+    effective_threshold = max(0.95, float(threshold) if threshold is not None else floor, floor)
+
+    if source == "unified_repair_synthesizer":
+        rejection_reasons.append("synthetic_claim_source")
+
+    pval_str = "" if proposed_val is None else str(proposed_val).strip()
+    if pval_str in ("", "repair_flagged") or pval_str.startswith(("Flagged ", "Pending repair")):
+        rejection_reasons.append("placeholder_value")
+
+    if float(confidence) <= effective_threshold:
+        rejection_reasons.append(
+            f"confidence_below_threshold ({float(confidence):.3f} <= {effective_threshold:.3f})"
+        )
+
+    if risk != "LOW":
+        rejection_reasons.append(f"risk_level_{risk}")
+
+    prov = provenance if isinstance(provenance, dict) else {}
+    feedback_validation = prov.get("feedback_validation_status")
+    if feedback_validation == "FAILED":
+        rejection_reasons.append("feedback_validation_failed")
+    elif feedback_validation == "REQUIRES_HUMAN_REVIEW":
+        rejection_reasons.append("feedback_requires_human_review")
+    elif feedback_validation != "VALIDATED":
+        rejection_reasons.append("feedback_validation_missing")
+
+    if prov.get("requires_human_review"):
+        rejection_reasons.append("requires_human_review")
+
+    audit_enabled = bool(getattr(settings, "confidence_audit_enabled", True))
+    audit = prov.get("confidence_audit")
+    if audit is not None:
+        if not isinstance(audit, dict) or not audit.get("confidence_reliable", False):
+            rejection_reasons.append("confidence_unreliable")
+    elif audit_enabled:
+        rejection_reasons.append("confidence_audit_missing")
+
+    eligible = (
+        not rejection_reasons
+        and float(confidence) > effective_threshold
+        and risk == "LOW"
+    )
+    return eligible, risk, {"rejection_reasons": rejection_reasons}
+
+
+async def _register_patch_on_microservice(
+    client: Any,
+    repair_url: str,
+    patch: CorrectionPatch,
+) -> bool:
+    """Register a local CorrectionPatch on the repair microservice preserving its patch_id."""
+    from app.services.repair_service_auth import build_repair_service_headers
+
+    prov = dict(patch.provenance or {}) if isinstance(patch.provenance, dict) else {}
+    prov.pop("_ms_synced", None)
+    entity_name = prov.get("entity_name") or patch.entity_id
+    prov.setdefault("entity_name", entity_name)
+    payload = {
+        "patch_id": patch.patch_id,
+        "entity_id": patch.entity_id,
+        "entity_name": entity_name,
+        "attribute": patch.attribute,
+        "canonical_value": patch.canonical_value,
+        "corrected_value": patch.corrected_value,
+        "confidence": float(getattr(patch, "confidence", 0.75) or 0.75),
+        "provenance": prov,
+        "approved": False,
+    }
+    svc_headers = build_repair_service_headers(["patch_read", "patch_create"])
+    res = await client.post(f"{repair_url}/api/patches", json=payload, headers=svc_headers)
+    return res.status_code in (200, 201)
+
+
+async def _sync_approve_to_microservice(
+    patch: CorrectionPatch,
+    actor: str,
+    *,
+    tenant_id: Optional[str] = None,
+    repair_service_url: Optional[str] = None,
+    force_register: bool = False,
+) -> bool:
+    """Sync patch approval to the repair microservice, registering missing patches before approving."""
+    try:
+        import httpx
+        from app.config import get_settings
+        from app.services.repair_service_auth import build_repair_user_headers
+
+        repair_url = repair_service_url if repair_service_url is not None else get_settings().repair_service_url
+        if not repair_url:
+            return False
+
+        prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+        headers = build_repair_user_headers(actor, roles=["reviewer", "admin"], tenant_id=tenant_id)
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            if force_register or not prov.get("_ms_synced"):
+                await _register_patch_on_microservice(client, repair_url, patch)
+            res = await client.post(f"{repair_url}/api/patches/{patch.patch_id}/approve", headers=headers)
+            if res.status_code == 404:
+                if await _register_patch_on_microservice(client, repair_url, patch):
+                    res = await client.post(f"{repair_url}/api/patches/{patch.patch_id}/approve", headers=headers)
+            if res.status_code == 200 and isinstance(patch.provenance, dict):
+                patch.provenance["_ms_synced"] = True
+                return True
+            return res.status_code == 200
+    except Exception as ms_exc:
+        logger.debug("Repair microservice approve sync notice for %s: %s", patch.patch_id, ms_exc)
+        return False
+
+
+async def _sync_promote_to_microservice(
+    patch: CorrectionPatch,
+    actor: str,
+    *,
+    tenant_id: Optional[str] = None,
+    repair_service_url: Optional[str] = None,
+) -> bool:
+    """Sync patch promotion to the repair microservice, auto-repairing missing or unapproved state."""
+    try:
+        import httpx
+        from app.config import get_settings
+        from app.services.repair_service_auth import build_repair_user_headers
+
+        repair_url = repair_service_url if repair_service_url is not None else get_settings().repair_service_url
+        if not repair_url:
+            return False
+
+        headers = build_repair_user_headers(actor, roles=["admin", "reviewer"], tenant_id=tenant_id)
+        url = f"{repair_url}/api/governance/promote/{patch.patch_id}"
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            res = await client.post(url, headers=headers)
+            if res.status_code == 404 or (res.status_code == 403 and "approval required" in res.text.lower()):
+                prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+                approver_actor = prov.get("approver_username") or getattr(patch, "approved_by", None) or actor
+                if await _sync_approve_to_microservice(
+                    patch,
+                    approver_actor,
+                    tenant_id=tenant_id,
+                    repair_service_url=repair_url,
+                    force_register=(res.status_code == 404),
+                ):
+                    res = await client.post(url, headers=headers)
+            return res.status_code == 200
+    except Exception as ms_prom_exc:
+        logger.debug("Repair microservice promote sync notice for %s: %s", patch.patch_id, ms_prom_exc)
+        return False
+
+
+async def apply_auto_approval_to_patch(
+    patch_layer: Any,
+    patch: CorrectionPatch,
+    *,
+    actor: str = "hands_free_auto_repair",
+    receipt_mode: str = "hands_free_auto_approval",
+    repair_service_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Transition an eligible PENDING patch to APPROVED and activate it per serving mode."""
+    import os
+    import uuid as _uuid
+    from types import SimpleNamespace
+    from amc_publication.vector_bridge28 import verified_mode
+    from app.config import get_settings
+    from app.graph.correction_patch_layer import PatchStatus
+
+    settings = get_settings()
+    if getattr(settings, "repair_require_four_eyes", False):
+        prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+        proposer_username = prov.get("proposer_username") or prov.get("actor_id")
+        proposer_id = prov.get("proposer_id") or prov.get("user_id")
+
+        if not proposer_username and not proposer_id:
+            logger.warning("FOUR_EYES_PROPOSER_UNKNOWN: patch=%s", patch.patch_id)
+            try:
+                from app.validation.metrics import get_validation_metrics
+                get_validation_metrics().record_four_eyes_proposer_unknown()
+            except Exception:
+                pass
+
+        if (proposer_username and proposer_username == actor) or (proposer_id and proposer_id == actor):
+            logger.warning(
+                "FOUR_EYES_AUTO_APPROVAL_BLOCKED: patch=%s proposer=%s",
+                patch.patch_id,
+                proposer_username or proposer_id,
+            )
+            try:
+                from app.validation.metrics import get_validation_metrics
+                metrics = get_validation_metrics()
+                metrics.record_four_eyes_violation()
+                metrics.record_auto_approval_blocked(["four_eyes_policy_violation"])
+            except Exception:
+                pass
+            return {"approved": False, "activated": False, "reason": "four_eyes_policy_violation"}
+
+        # TODO(phase2.1): populate feedback_validated_by when an independent human validator identity is tracked
+        validator_identity = (
+            prov.get("feedback_validated_by")
+            or prov.get("validator_username")
+            or prov.get("validated_by")
+        )
+        if validator_identity and (
+            (proposer_username and proposer_username == validator_identity)
+            or (proposer_id and proposer_id == validator_identity)
+        ):
+            logger.warning(
+                "FOUR_EYES_AUTO_APPROVAL_BLOCKED: patch=%s proposer=%s",
+                patch.patch_id,
+                proposer_username or proposer_id,
+            )
+            try:
+                from app.validation.metrics import get_validation_metrics
+                metrics = get_validation_metrics()
+                metrics.record_four_eyes_violation()
+                metrics.record_auto_approval_blocked(["four_eyes_policy_violation"])
+            except Exception:
+                pass
+            return {"approved": False, "activated": False, "reason": "four_eyes_policy_violation"}
+
+        if prov.get("feedback_validation_status") != "VALIDATED":
+            logger.warning(
+                "AUTO_APPROVAL_BLOCKED: patch=%s reason=missing_independent_validation",
+                patch.patch_id,
+            )
+            try:
+                from app.validation.metrics import get_validation_metrics
+                get_validation_metrics().record_auto_approval_blocked(["missing_independent_validation"])
+            except Exception:
+                pass
+            return {"approved": False, "activated": False, "reason": "missing_independent_validation"}
+
+    current_status = patch.status if hasattr(patch, "status") else PatchStatus.PENDING
+    if isinstance(current_status, str):
+        current_status = PatchStatus(current_status)
+    if current_status != PatchStatus.PENDING:
+        return {"approved": False, "activated": False, "reason": f"status_{current_status.value}"}
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    base_prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+    patch.provenance = {**base_prov, "approver_username": actor, "auto_approved": True}
+    patch.status = PatchStatus.APPROVED
+    patch.approved_at = now_iso
+    patch.approved_by = actor
+    patch.approved = True
+    patch.expires_at = None
+    await patch_layer._update_patch(patch.patch_id, patch)
+
+    tenant_id = patch.provenance.get("tenant_id") if isinstance(patch.provenance, dict) else None
+
+    # Sync approval to in-process RepairEngine
+    re_engine = None
+    try:
+        from app.adapters_config import get_repair_engine
+        re_engine = get_repair_engine()
+        ms_patch = await re_engine.patch_layer.get_patch(patch.patch_id)
+        if not ms_patch:
+            await re_engine.add_correction(
+                entity_id=patch.entity_id,
+                attribute=patch.attribute,
+                canonical_value=patch.canonical_value,
+                corrected_value=patch.corrected_value,
+                confidence=patch.confidence,
+                provenance=patch.provenance or {},
+                approved=False,
+                patch_id=patch.patch_id,
+                entity_name=(patch.provenance or {}).get("entity_name") if isinstance(patch.provenance, dict) else None,
+            )
+            ms_patch = await re_engine.patch_layer.get_patch(patch.patch_id)
+        if ms_patch:
+            ms_patch.provenance = {**(ms_patch.provenance or {}), "approver_username": actor, "auto_approved": True}
+            await re_engine.patch_layer.cache.set(re_engine.patch_layer._key(patch.patch_id), ms_patch.to_dict())
+            await re_engine.approve_correction(patch.patch_id, actor=actor)
+    except Exception as re_exc:
+        logger.debug("In-process RepairEngine auto-approve sync notice: %s", re_exc)
+
+    # Sync approval to repair microservice when configured
+    if await _sync_approve_to_microservice(
+        patch,
+        actor,
+        tenant_id=tenant_id,
+        repair_service_url=repair_service_url,
+    ):
+        await patch_layer._update_patch(patch.patch_id, patch)
+
+    mode = verified_mode()
+    has_signed_corpus = bool(
+        os.getenv("AMC_PUBLICATION_CORPUS_SNAPSHOT")
+        and os.getenv("AMC_PUBLICATION_CORPUS_SIGNING_KEY")
+        and os.getenv("AMC_PUBLICATION_SOURCE_CATALOG")
+    )
+    if mode == "enforce" or has_signed_corpus:
+        work_id = None
+        if has_signed_corpus:
+            try:
+                from app.core.database import SessionLocal
+                from amc_publication.approval_catalog26 import queue_from_environment_26 as queue_from_environment
+                work_id = queue_from_environment(
+                    sessions=SessionLocal,
+                    patch=patch,
+                    actor=SimpleNamespace(username=actor),
+                )
+            except Exception as q_exc:
+                logger.warning("Auto-approval queued-publication deferred for %s: %s", patch.patch_id, q_exc)
+        log_governance_audit("AUTO_APPROVE", patch.patch_id, actor, {"mode": mode, "work_id": work_id})
+        return {"approved": True, "activated": False, "work_id": work_id, "mode": mode}
+
+    receipt = {
+        "receipt_id": f"rcpt_{_uuid.uuid4().hex[:12]}",
+        "patch_id": patch.patch_id,
+        "approved_by": actor,
+        "promoted_by": actor,
+        "verified_at": now_iso,
+        "status": "VERIFIED",
+        "mode": receipt_mode,
+    }
+    staged = await patch_layer.stage_patch(patch.patch_id, receipt=receipt)
+    verified = staged and await patch_layer.verify_patch(patch.patch_id, receipt=receipt)
+    activated = verified and await patch_layer.activate_patch(patch.patch_id, receipt=receipt)
+    if not activated:
+        return {"approved": True, "activated": False, "mode": mode}
+
+    if re_engine is not None:
+        try:
+            await re_engine.promote_patch(patch.patch_id, actor=actor, receipt=receipt)
+        except Exception as re_prom_exc:
+            logger.debug("In-process RepairEngine auto-promote sync notice: %s", re_prom_exc)
+
+    await _sync_promote_to_microservice(
+        patch,
+        actor,
+        tenant_id=tenant_id,
+        repair_service_url=repair_service_url,
+    )
+
+    for cache_fn in (
+        lambda: __import__("app.retrieval.cache", fromlist=["get_semantic_cache"]).get_semantic_cache().clear(),
+        lambda: __import__("app.engine.intent_cache", fromlist=["clear_cache"]).clear_cache(),
+        lambda: __import__("app.feedback.intent_matcher", fromlist=["clear_pending_feedback_cache"]).clear_pending_feedback_cache(suppress_prior_feedbacks=False),
+    ):
+        try:
+            cache_fn()
+        except Exception:
+            pass
+
+    log_governance_audit("AUTO_APPROVE_ACTIVE", patch.patch_id, actor, receipt)
+    return {"approved": True, "activated": True, "receipt": receipt, "mode": mode}
 
 
 def log_governance_audit(action: str, patch_id: str, actor: str, details: Optional[Dict[str, Any]] = None):
@@ -259,6 +635,14 @@ async def get_pending_corrections(
                 "recorded_at": patch.created_at
             })
 
+        src = patch.provenance.get("extraction_method") if isinstance(patch.provenance, dict) else None
+        eligible, _, _ = is_auto_approve_eligible(
+            patch.confidence,
+            patch.canonical_value,
+            patch.corrected_value,
+            source=src,
+            provenance=patch.provenance,
+        )
         p_status = patch.status.value if hasattr(patch.status, "value") else str(getattr(patch, "status", "PENDING"))
         proposals.append(
             CorrectionProposal(
@@ -274,7 +658,8 @@ async def get_pending_corrections(
                 created_at=patch.created_at,
                 expires_at=patch.expires_at,
                 feedback_count=len(evidence),
-                risk_level=risk
+                risk_level=risk,
+                auto_approve_eligible=eligible,
             )
         )
 
@@ -501,6 +886,24 @@ def get_correction_detail(
     )
 
 
+def _extract_four_eyes_violation(patch: Any, current_user: CurrentUser) -> Optional[str]:
+    """Return offending proposer identity if manual approval violates four-eyes policy, else None."""
+    prov = getattr(patch, "provenance", None)
+    if not isinstance(prov, dict):
+        return None
+    proposer_username = prov.get("proposer_username") or prov.get("actor_id")
+    proposer_id = prov.get("proposer_id") or prov.get("user_id")
+
+    curr_uname_norm = (current_user.username or "").strip().lower()
+    curr_uid_norm = str(getattr(current_user, "user_id", None) or current_user.username or "").strip().lower()
+
+    if proposer_username and str(proposer_username).strip().lower() == curr_uname_norm:
+        return str(proposer_username)
+    if proposer_id and str(proposer_id).strip().lower() == curr_uid_norm:
+        return str(proposer_username or proposer_id)
+    return None
+
+
 @router.post("/approve/{patch_id}", response_model=Dict[str, Any])
 async def approve_correction(
     patch_id: str,
@@ -540,40 +943,27 @@ async def approve_correction(
         )
     
     # A04: Four-eyes enforcement - approver cannot be proposer
-    proposer_username = None
-    proposer_id = None
-    if hasattr(patch, 'provenance') and patch.provenance:
-        proposer_username = patch.provenance.get("proposer_username") or patch.provenance.get("actor_id")
-        proposer_id = patch.provenance.get("proposer_id") or patch.provenance.get("user_id")
-    
-    current_user_id = getattr(current_user, 'user_id', None) or current_user.username
-    
-    if proposer_username and proposer_username == current_user.username:
+    violating_proposer = _extract_four_eyes_violation(patch, current_user)
+    if violating_proposer:
         logger.warning(
             "FOUR_EYES_VIOLATION: User %s attempted to approve their own patch %s",
             current_user.username,
-            patch_id
+            patch_id,
         )
+        try:
+            from app.validation.metrics import get_validation_metrics
+            get_validation_metrics().record_four_eyes_violation()
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Four-eyes policy violation: Cannot approve your own patch (proposed by {proposer_username})"
-        )
-    
-    if proposer_id and proposer_id == current_user_id:
-        logger.warning(
-            "FOUR_EYES_VIOLATION: User %s (id=%s) attempted to approve their own patch %s",
-            current_user.username,
-            current_user_id,
-            patch_id
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Four-eyes policy violation: Cannot approve your own patch"
+            detail=f"Four-eyes policy violation: Cannot approve your own patch (proposed by {violating_proposer})",
         )
 
     # Sync path: Transition to APPROVED state only
     from app.graph.correction_patch_layer import PatchStatus
-    patch.provenance = {**(patch.provenance or {}), "approver_username": current_user.username}
+    base_prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+    patch.provenance = {**base_prov, "approver_username": current_user.username}
     patch.status = PatchStatus.APPROVED
     patch.approved_at = datetime.now(timezone.utc).isoformat() + "Z"
     patch.approved_by = current_user.username
@@ -596,21 +986,12 @@ async def approve_correction(
     except Exception as re_exc:
         logger.debug("In-process RepairEngine approve sync notice: %s", re_exc)
 
-    try:
-        import httpx
-        from app.config import get_settings
-        repair_url = get_settings().repair_service_url
-        if repair_url:
-            from app.services.repair_service_auth import build_repair_user_headers
-            headers = build_repair_user_headers(
-                current_user.username,
-                roles=["reviewer", "admin"],
-                tenant_id=getattr(current_user, "tenant_id", None),
-            )
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                await client.post(f"{repair_url}/api/patches/{patch_id}/approve", headers=headers)
-    except Exception as ms_exc:
-        logger.debug("Repair microservice approve sync notice: %s", ms_exc)
+    if await _sync_approve_to_microservice(
+        patch,
+        current_user.username,
+        tenant_id=getattr(current_user, "tenant_id", None),
+    ):
+        await patch_layer._update_patch(patch_id, patch)
 
     # Update matching RepairProposal status in SQLite if linked via response_id
     try:
@@ -748,17 +1129,11 @@ async def batch_approve_corrections(
             
             if payload.action == "approve":
                 # Four-eyes check for approval
-                proposer_username = None
-                proposer_id = None
-                if hasattr(patch, 'provenance') and patch.provenance:
-                    proposer_username = patch.provenance.get("proposer_username") or patch.provenance.get("actor_id")
-                    proposer_id = patch.provenance.get("proposer_id") or patch.provenance.get("user_id")
-                
-                if (proposer_username and proposer_username == current_user.username) or \
-                   (proposer_id and proposer_id == current_user_id):
+                violating_proposer = _extract_four_eyes_violation(patch, current_user)
+                if violating_proposer:
                     four_eyes_violations.append({
                         "patch_id": pid,
-                        "proposer": proposer_username or proposer_id,
+                        "proposer": violating_proposer,
                         "reason": "Cannot approve own patch"
                     })
                     logger.warning(
@@ -766,10 +1141,16 @@ async def batch_approve_corrections(
                         current_user.username,
                         pid
                     )
+                    try:
+                        from app.validation.metrics import get_validation_metrics
+                        get_validation_metrics().record_four_eyes_violation()
+                    except Exception:
+                        pass
                     continue
                 
                 from app.graph.correction_patch_layer import PatchStatus
-                patch.provenance = {**(patch.provenance or {}), "approver_username": current_user.username}
+                base_prov = patch.provenance if isinstance(patch.provenance, dict) else {}
+                patch.provenance = {**base_prov, "approver_username": current_user.username}
                 patch.status = PatchStatus.APPROVED
                 patch.approved_at = datetime.now(timezone.utc).isoformat() + "Z"
                 patch.approved_by = current_user.username
@@ -782,21 +1163,12 @@ async def batch_approve_corrections(
                     await get_repair_engine().approve_correction(pid, actor=current_user.username)
                 except Exception:
                     pass
-                try:
-                    import httpx
-                    from app.config import get_settings
-                    repair_url = get_settings().repair_service_url
-                    if repair_url:
-                        from app.services.repair_service_auth import build_repair_user_headers
-                        headers = build_repair_user_headers(
-                            current_user.username,
-                            roles=["reviewer", "admin"],
-                            tenant_id=getattr(current_user, "tenant_id", None),
-                        )
-                        async with httpx.AsyncClient(timeout=3.0) as client:
-                            await client.post(f"{repair_url}/api/patches/{pid}/approve", headers=headers)
-                except Exception:
-                    pass
+                if await _sync_approve_to_microservice(
+                    patch,
+                    current_user.username,
+                    tenant_id=getattr(current_user, "tenant_id", None),
+                ):
+                    await patch_layer._update_patch(pid, patch)
 
                 succeeded.append(pid)
                 log_governance_audit("APPROVE_BATCH", pid, current_user.username, {"comment": payload.comment})
@@ -859,129 +1231,178 @@ async def run_governance_batch(
     payload: Optional[GovernanceBatchIn] = None,
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Run automated governance batch processor (REP-01 FIX: confidence-based auto-approval DISABLED).
-    
-    SEC-02 FIX: Uses JWT-verified role instead of X-User-Role header.
-    REP-01 FIX: Confidence threshold now only affects REVIEW PRIORITY, not automatic approval.
-    All patches require explicit human approval via /approve/{patch_id} or /batch-approve.
-    
-    Evaluates all pending patches and categorizes them by risk/confidence for review prioritization:
-    - High-confidence (>= threshold) LOW risk patches → "recommended_for_approval" list
-    - Very low confidence (< 0.50) → "recommended_for_rejection" list  
-    - All others → "requires_detailed_review" list
-    
-    NO PATCHES ARE AUTOMATICALLY APPROVED OR PROMOTED.
+    """Run automated governance batch processor.
 
-    Args:
-        payload (Optional[GovernanceBatchIn]): Request or event payload.
-        current_user: Authenticated user from JWT
-        db (Session): Database session instance.
-
-    Returns:
-        Dict[str, Any]: Dictionary containing result data or status.
+    When repair_auto_approve_enabled is True, auto-approves (and activates in off mode)
+    pending patches with confidence > max(0.95, auto_approve_threshold) and LOW risk.
+    All other patches remain flagged for explicit human review.
     """
     require_approval_role(current_user)
-    
-    threshold = payload.auto_approve_threshold if payload else 0.95
+    from app.config import get_settings
+
+    settings = get_settings()
+    requested_threshold = payload.auto_approve_threshold if payload else settings.repair_confidence_threshold
+    threshold = max(0.95, float(requested_threshold), float(settings.repair_confidence_threshold))
     max_risk = payload.max_risk_level if payload else "LOW"
     dry_run = payload.dry_run if payload else False
-    
-    logger.warning(
-        "REP-01 COMPLIANCE: run_governance_batch invoked but automatic approval is DISABLED. "
-        "User %s must review and explicitly approve patches via /approve or /batch-approve endpoints.",
-        current_user.username
-    )
+    auto_enabled = bool(getattr(settings, "repair_auto_approve_enabled", False))
 
     patch_layer = get_correction_patch_layer()
     pending = list(patch_layer.get_all_pending())
 
     # Synchronize any pending corrections from the repair microservice into local patch layer
     try:
-        from app.services.service_client import get_service_client
-        client = get_service_client()
-        m_patches = await client.get_repair_patches(approved=False)
-        for mp in m_patches:
-            pid = mp.get("patch_id")
-            if pid and not any(p.patch_id == pid for p in pending):
-                cp = CorrectionPatch(
-                    patch_id=pid,
-                    entity_id=mp.get("entity_id", "unknown"),
-                    attribute=mp.get("attribute", "general"),
-                    canonical_value=mp.get("canonical_value") or mp.get("original_value"),
-                    corrected_value=mp.get("corrected_value"),
-                    confidence=float(mp.get("confidence", 0.75)),
-                    provenance=mp.get("provenance", {}),
-                    approved=False,
-                    created_at=mp.get("created_at") or (datetime.utcnow().isoformat() + "Z"),
-                    expires_at=mp.get("expires_at"),
+        repair_url = getattr(settings, "repair_service_url", None)
+        if repair_url:
+            import httpx
+            from app.services.repair_service_auth import build_repair_service_headers
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                resp = await client.get(
+                    f"{repair_url}/api/patches/pending",
+                    headers=build_repair_service_headers(["patch_read"]),
                 )
-                pending.append(cp)
-                if pid not in patch_layer.patches:
-                    patch_layer.patches[pid] = cp
+                if resp.status_code == 200:
+                    m_patches = resp.json().get("patches", [])
+                    for mp in m_patches:
+                        pid = mp.get("patch_id")
+                        if pid and not any(p.patch_id == pid for p in pending) and not mp.get("approved"):
+                            cp = CorrectionPatch(
+                                patch_id=pid,
+                                entity_id=mp.get("entity_id", "unknown"),
+                                attribute=mp.get("attribute", "general"),
+                                canonical_value=mp.get("canonical_value") or mp.get("original_value"),
+                                corrected_value=mp.get("corrected_value"),
+                                confidence=float(mp.get("confidence", 0.75)),
+                                provenance=mp.get("provenance", {}),
+                                approved=False,
+                                created_at=mp.get("created_at") or (datetime.now(timezone.utc).isoformat()),
+                                expires_at=mp.get("expires_at"),
+                            )
+                            pending.append(cp)
+                            if not patch_layer.get_patch_by_id(pid):
+                                await patch_layer._update_patch(pid, cp)
     except Exception as exc:
         logger.debug("Microservice batch sync notice: %s", exc)
 
     total_evaluated = len(pending)
-    recommended_for_approval: List[str] = []  # High confidence + low risk (still needs human approval)
-    recommended_for_rejection: List[str] = []  # Very low confidence
-    requires_detailed_review: List[str] = []   # Medium confidence or higher risk
+    if not auto_enabled:
+        logger.warning(
+            "REP-01 COMPLIANCE: run_governance_batch invoked while repair_auto_approve_enabled=False."
+        )
+        recommended_for_approval: List[str] = []
+        recommended_for_rejection: List[str] = []
+        requires_detailed_review: List[str] = []
+        for patch in pending:
+            risk = assess_risk_level(patch.confidence, patch.canonical_value, patch.corrected_value)
+            risk_acceptable = (risk == "LOW") if max_risk == "LOW" else (risk in ("LOW", "MEDIUM"))
+            if patch.confidence > threshold and risk_acceptable:
+                recommended_for_approval.append(patch.patch_id)
+            elif patch.confidence < 0.50:
+                recommended_for_rejection.append(patch.patch_id)
+            else:
+                requires_detailed_review.append(patch.patch_id)
+        return {
+            "status": "review_categorization_completed",
+            "message": "REP-01 COMPLIANCE: Auto-approval disabled. Use /batch-approve to approve recommended patches.",
+            "total_evaluated": total_evaluated,
+            "recommended_for_approval": len(recommended_for_approval),
+            "recommended_for_rejection": len(recommended_for_rejection),
+            "requires_detailed_review": len(requires_detailed_review),
+            "recommended_approval_patches": recommended_for_approval,
+            "recommended_rejection_patches": recommended_for_rejection,
+            "detailed_review_patches": requires_detailed_review,
+            "dry_run": dry_run,
+            "threshold_used": threshold,
+            "max_risk_level": max_risk,
+            "categorized_by": current_user.username,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
 
-    # No actual mutations - only categorization for review prioritization
+    approved_patches: List[str] = []
+    activated_patches: List[str] = []
+    recommended_for_rejection = []
+    needs_review_patches: List[str] = []
+
     for patch in pending:
-        risk = assess_risk_level(patch.confidence, patch.canonical_value, patch.corrected_value)
-        risk_acceptable = (risk == "LOW") if max_risk == "LOW" else (risk in ("LOW", "MEDIUM"))
-
-        if patch.confidence >= threshold and risk_acceptable:
-            # REP-01: DO NOT auto-approve, only recommend
-            recommended_for_approval.append(patch.patch_id)
+        src = patch.provenance.get("extraction_method") if isinstance(patch.provenance, dict) else None
+        eligible, risk, gate_details = is_auto_approve_eligible(
+            patch.confidence,
+            patch.canonical_value,
+            patch.corrected_value,
+            threshold=threshold,
+            source=src,
+            provenance=patch.provenance,
+        )
+        if not eligible:
             logger.info(
-                "Patch %s recommended for approval (confidence=%.2f, risk=%s) - REQUIRES HUMAN APPROVAL",
-                patch.patch_id, patch.confidence, risk
+                "AUTO_APPROVAL_BLOCKED: patch_id=%s, reasons=%s",
+                patch.patch_id,
+                gate_details["rejection_reasons"],
             )
-        elif patch.confidence < 0.50:
-            # Recommend rejection for very low confidence
-            recommended_for_rejection.append(patch.patch_id)
-            logger.info(
-                "Patch %s recommended for rejection (confidence=%.2f)",
-                patch.patch_id, patch.confidence
+            try:
+                from app.validation.metrics import get_validation_metrics
+                get_validation_metrics().record_auto_approval_blocked(
+                    gate_details["rejection_reasons"]
+                )
+            except Exception:
+                pass
+        if eligible:
+            if dry_run:
+                approved_patches.append(patch.patch_id)
+                continue
+            outcome = await apply_auto_approval_to_patch(
+                patch_layer,
+                patch,
+                actor="auto_governance_batch",
+                receipt_mode="governance_auto_batch",
             )
+            if outcome.get("approved"):
+                approved_patches.append(patch.patch_id)
+                if outcome.get("activated"):
+                    activated_patches.append(patch.patch_id)
+                resp_id = patch.provenance.get("response_id") if isinstance(patch.provenance, dict) else None
+                if resp_id and db is not None:
+                    try:
+                        prop = db.query(RepairProposal).filter(
+                            RepairProposal.unified_record_ref == resp_id
+                        ).first()
+                        if prop and getattr(prop, "status", None) == "pending":
+                            now_iso = datetime.now(timezone.utc).isoformat()
+                            prop.status = "applied" if outcome.get("activated") else "approved"
+                            prop.reviewed_by = "auto_governance_batch"
+                            prop.reviewed_at = now_iso
+                            if outcome.get("activated"):
+                                prop.applied_at = now_iso
+                            db.commit()
+                    except Exception as db_exc:
+                        logger.debug("RepairProposal batch auto-approve sync notice: %s", db_exc)
+            else:
+                needs_review_patches.append(patch.patch_id)
         else:
-            # Requires detailed human review
-            requires_detailed_review.append(patch.patch_id)
-            logger.info(
-                "Patch %s requires detailed review (confidence=%.2f, risk=%s)",
-                patch.patch_id, patch.confidence, risk
-            )
-    
-    #  REP-01 FIX: DO NOT call microservice or scheduler auto-approval - those also need fixing
-    # Commenting out to prevent bypassing human approval requirement
-    # microservice_report = None
-    # if repair_int and not dry_run:
-    #     try:
-    #         microservice_report = await repair_int.run_governance_batch(auto_approve_threshold=threshold)
-    #     except Exception as exc:
-    #         logger.debug("Microservice run_governance_batch notice: %s", exc)
-    
-    logger.warning(
-        "REP-01 COMPLIANCE: Microservice and scheduler auto-approval calls DISABLED. "
-        "All approvals must go through explicit /approve or /batch-approve endpoints."
-    )
+            needs_review_patches.append(patch.patch_id)
+            if patch.confidence < 0.50:
+                recommended_for_rejection.append(patch.patch_id)
 
     return {
-        "status": "review_categorization_completed",
-        "message": "REP-01 COMPLIANCE: No automatic approvals performed. Use /batch-approve to approve recommended patches.",
+        "status": "completed",
+        "message": (
+            f"Auto-approved {len(approved_patches)} patch(es) with confidence > {threshold:.2f} and LOW risk; "
+            f"{len(needs_review_patches)} require manual review."
+        ),
         "total_evaluated": total_evaluated,
-        "recommended_for_approval": len(recommended_for_approval),
+        "approved": len(approved_patches),
+        "activated": len(activated_patches),
+        "needs_review": len(needs_review_patches),
+        "approved_patches": approved_patches,
+        "activated_patches": activated_patches,
+        "needs_review_patches": needs_review_patches,
         "recommended_for_rejection": len(recommended_for_rejection),
-        "requires_detailed_review": len(requires_detailed_review),
-        "recommended_approval_patches": recommended_for_approval,
         "recommended_rejection_patches": recommended_for_rejection,
-        "detailed_review_patches": requires_detailed_review,
         "dry_run": dry_run,
         "threshold_used": threshold,
-        "max_risk_level": max_risk,
-        "categorized_by": current_user.username,
-        "timestamp": datetime.utcnow().isoformat() + "Z"
+        "max_risk_level": "LOW",
+        "processed_by": current_user.username,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -1179,21 +1600,11 @@ async def promote_patch_direct(
         logger.debug("In-process RepairEngine promote sync notice: %s", re_exc)
 
     # Sync promotion to repair microservice (port 8002)
-    try:
-        import httpx
-        from app.config import get_settings
-        repair_url = get_settings().repair_service_url
-        if repair_url:
-            from app.services.repair_service_auth import build_repair_user_headers
-            headers = build_repair_user_headers(
-                current_user.username,
-                roles=["admin", "reviewer"],
-                tenant_id=getattr(current_user, "tenant_id", None),
-            )
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                await client.post(f"{repair_url}/api/governance/promote/{patch_id}", headers=headers)
-    except Exception as ms_exc:
-        logger.debug("Repair microservice promote sync notice: %s", ms_exc)
+    await _sync_promote_to_microservice(
+        patch,
+        current_user.username,
+        tenant_id=getattr(current_user, "tenant_id", None),
+    )
 
     # Update DB records (RepairProposal, UnifiedEvaluationRecord, FeedbackIssue)
     resolved_issue_id = None

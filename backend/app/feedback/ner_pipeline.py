@@ -68,7 +68,14 @@ class FeedbackNERPipeline:
     ATTRIBUTE_KEYWORDS = {
         "TER": ["ter", "expense ratio", "total expense", "cost ratio", "expense"],
         "NAV": ["nav", "net asset value", "unit price"],
-        "RETURN": ["return", "cagr", "performance", "growth", "returns", "1yr_return", "3yr_return", "5yr_return"],
+        "OPERATING_MARGIN": ["operating margin", "ebitda margin", "ebit margin", "operating profit margin"],
+        "NET_PROFIT_MARGIN": ["net profit margin", "pat margin", "net margin"],
+        "NET_PROFIT": ["net profit", "profit after tax", "net income", "pat"],
+        "DIVIDEND_YIELD": ["dividend yield"],
+        "SALES_GROWTH": ["sales growth", "revenue growth"],
+        "REVENUE": ["revenue", "turnover", "top line", "sales"],
+        "EPS": ["earnings per share", "eps"],
+        "RETURN": ["return", "cagr", "performance", "growth", "returns", "1yr_return", "3yr_return", "5yr_return", "roe", "roce"],
         "AUM": ["aum", "assets under management", "corpus", "fund size"],
         "EXIT_LOAD": ["exit load", "redemption charge", "exit fee"],
         "MIN_INVESTMENT": ["minimum investment", "min investment", "minimum amount"],
@@ -114,10 +121,13 @@ class FeedbackNERPipeline:
         if not feedback_text or not feedback_text.strip():
             return None
 
-        # 1. Extract entities
-        entities = self._extract_entities(feedback_text)
-        if not entities and original_query:
-            entities = self._extract_entities(original_query)
+        # 1. Extract entities from feedback and also preserve aliases from original query
+        fb_entities = self._extract_entities(feedback_text)
+        query_entities = self._extract_entities(original_query) if original_query else []
+        entities = sorted(fb_entities, key=len, reverse=True)
+        for qe in sorted(query_entities, key=len, reverse=True):
+            if qe.lower() not in {e.lower() for e in entities}:
+                entities.append(qe)
 
         # 2. Detect attribute
         attribute = self._detect_attribute(feedback_text)
@@ -143,9 +153,6 @@ class FeedbackNERPipeline:
         if asserted_val:
             confidence += 0.1
         confidence = min(confidence, 1.0)
-
-        # Sort entity candidates by length descending (longest/most specific first)
-        entities = sorted(entities, key=len, reverse=True)
 
         # 6. Entity resolution via FundNameMatcher
         resolved_id = None
@@ -224,19 +231,53 @@ class FeedbackNERPipeline:
                 if len(candidate) >= 4 and candidate.lower() not in self._NON_ENTITY_TERMS and candidate not in entities:
                     entities.append(candidate)
 
-        # Strategy 3: Generic capitalized scheme pattern
-        cap_pattern = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z0-9][A-Za-z0-9]+){1,5}(?:\s+Fund)?)\b")
+        # Strategy 3: Generic capitalized entity/scheme pattern (including uppercase acronyms & tickers)
+        cap_pattern = re.compile(
+            r"\b([A-Z][A-Za-z0-9&\-]*(?:\s+[A-Z0-9][A-Za-z0-9&\-]*){1,5})\b(?:\s*\(([A-Z0-9]{2,10})\))?"
+        )
         for m in cap_pattern.finditer(text):
             cand = m.group(1).strip()
-            if cand.lower() not in self._NON_ENTITY_TERMS and cand not in entities:
-                entities.append(cand)
+            ticker = (m.group(2) or "").strip()
+            full_cand = f"{cand} ({ticker})" if ticker else cand
+            for item in (full_cand, cand, ticker):
+                if item and item.lower() not in self._NON_ENTITY_TERMS and item not in entities:
+                    entities.append(item)
 
-        # Deduplicate and trim generic endings / attribute phrases
+        # Deduplicate and trim leading question words / generic endings / attribute phrases
+        _GENERIC_WORDS = frozenset({
+            "the", "a", "an", "of", "and", "in", "on", "for", "to", "is", "are", "was", "were",
+            "fund", "funds", "scheme", "schemes", "plan", "plans", "option", "options", "etf",
+            "growth", "direct", "regular", "idcw", "dividend", "payout", "reinvestment",
+            "mid", "cap", "large", "small", "flexi", "multi", "hybrid", "equity", "debt",
+            "balanced", "advantage", "index", "liquid", "gilt", "mutual", "class", "series",
+            "correction", "actual", "latest", "current", "nav", "aum", "ter",
+            *[k.replace(" ", "") for k in self.AMC_KEYWORDS], *self.AMC_KEYWORDS,
+        })
         cleaned: List[str] = []
         for e in entities:
-            e_clean = re.sub(r"\s+(?:is|has|was|should|wrong|ter|nav)$", "", e, flags=re.I).strip()
+            e_clean = re.sub(
+                r"^(?:What|Which|Who|How|When|Where|Why|Tell|Show|List|Give|Find)\s+(?:were|are|was|is|did|does|do)?\s*",
+                "",
+                e,
+                flags=re.I,
+            ).strip()
+            e_clean = re.sub(r"^(?:the|of|and)\s+", "", e_clean, flags=re.I).strip()
+            e_clean = re.sub(r"\s+(?:FY\d{2,4}|is|has|was|should|wrong|ter|nav|revenue|pat|margin)$", "", e_clean, flags=re.I).strip()
             e_norm = re.sub(r"^the\s+", "", e_clean, flags=re.I).lower()
-            if e_clean and e_norm not in self._NON_ENTITY_TERMS and e_clean not in cleaned:
+            words = [w for w in re.sub(r"[^\w\s]", " ", e_clean.lower()).split() if w]
+            # Drop single stopwords/generic AMC names (allow ISINs or tickers) and pure category phrases
+            is_isin_or_ticker = bool(re.match(r"^(?:INF[A-Z0-9]{9}|[A-Z]{2,8})$", e_clean)) and e_clean.lower() not in _GENERIC_WORDS
+            has_distinct_scheme_identity = (
+                is_isin_or_ticker
+                or (len(words) >= 2 and any(w not in _GENERIC_WORDS for w in words))
+                or (len(words) >= 2 and any(w in self.AMC_KEYWORDS for w in words) and len([w for w in words if w not in {"fund", "scheme", "plan", "mutual", "the", "of"}]) >= 2)
+            )
+            if (
+                e_clean
+                and e_norm not in self._NON_ENTITY_TERMS
+                and has_distinct_scheme_identity
+                and e_clean not in cleaned
+            ):
                 cleaned.append(e_clean)
 
         return cleaned

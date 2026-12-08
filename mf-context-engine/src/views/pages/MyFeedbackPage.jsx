@@ -607,6 +607,8 @@ export default function MyFeedbackPage() {
                     padding: "8px 12px",
                     borderRadius: "6px",
                     fontStyle: "italic",
+                    overflowWrap: "anywhere",
+                    wordBreak: "break-word",
                   }}
                 >
                   "{inspectingIssue.canonical_query_text}"
@@ -667,6 +669,8 @@ export default function MyFeedbackPage() {
                           padding: "6px 10px",
                           fontSize: "12px",
                           color: "#334155",
+                          overflowWrap: "anywhere",
+                          wordBreak: "break-word",
                         }}
                       >
                         {comment}
