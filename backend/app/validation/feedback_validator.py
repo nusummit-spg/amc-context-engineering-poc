@@ -16,7 +16,11 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from app.feedback.correction_extractor import CorrectionExtractor
+from app.feedback.correction_extractor import (
+    CorrectionExtractor,
+    extract_claim_with_fallback,
+    resolve_entity_fallback,
+)
 from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
 from app.validation.ground_truth_validator import (
     _extract_attribute_from_props,
@@ -296,52 +300,42 @@ class FeedbackValidator:
     def _try_extract_claims(self, ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Attempt structured claim extraction from feedback text when claims are not provided."""
         if ctx["valid_claims"]:
+            has_entity = any(
+                bool(str(c.get("entity_id") or c.get("entity_name") or "").strip())
+                for c in ctx["valid_claims"]
+            )
+            if not has_entity and (ctx["feedback_text"] or ctx["query_text"] or ctx["response_text"]):
+                ent_name = (
+                    self._extractor._extract_entity(ctx["query_text"])
+                    or self._extractor._extract_entity(ctx["feedback_text"])
+                    or self._extractor._extract_entity(ctx["response_text"])
+                )
+                ent_id = None
+                if not ent_name:
+                    ent_id, ent_name = resolve_entity_fallback(
+                        feedback_text=ctx["feedback_text"],
+                        original_query=ctx["query_text"],
+                        original_response=ctx["response_text"],
+                    )
+                if ent_id or ent_name:
+                    for claim in ctx["valid_claims"]:
+                        if not str(claim.get("entity_id") or claim.get("entity_name") or "").strip():
+                            claim["entity_id"] = ent_id or ent_name
+                            claim["entity_name"] = ent_name or ent_id
             return ctx["valid_claims"]
+
         if not ctx["feedback_text"]:
             return []
 
-        extracted = self._extractor.extract_claim(
+        claim = extract_claim_with_fallback(
             feedback_text=ctx["feedback_text"],
             original_response=ctx["response_text"],
             original_query=ctx["query_text"],
+            extractor=self._extractor,
         )
-        if extracted:
-            claim = {
-                "entity_id": extracted.entity_id or extracted.entity_name,
-                "entity_name": extracted.entity_name or extracted.entity_id,
-                "attribute": extracted.attribute,
-                "asserted_value": extracted.asserted_value,
-                "rejected_value": extracted.rejected_value,
-                "confidence": extracted.confidence,
-                "source": "correction_extractor",
-            }
+        if claim:
             ctx["valid_claims"] = [claim]
             return [claim]
-
-        try:
-            from app.feedback import get_ner_pipeline
-            ner_claim = get_ner_pipeline().extract_structured_claim(
-                feedback_text=ctx["feedback_text"],
-                original_query=ctx["query_text"] or None,
-            )
-            if ner_claim:
-                eid = ner_claim.resolved_entity_id or (
-                    ner_claim.entity_candidates[0] if ner_claim.entity_candidates else None
-                )
-                ename = ner_claim.resolved_entity_name or eid
-                claim = {
-                    "entity_id": eid,
-                    "entity_name": ename,
-                    "attribute": ner_claim.attribute,
-                    "asserted_value": ner_claim.asserted_value,
-                    "rejected_value": ner_claim.rejected_value,
-                    "confidence": ner_claim.confidence,
-                    "source": "ner_pipeline",
-                }
-                ctx["valid_claims"] = [claim]
-                return [claim]
-        except Exception as exc:
-            logger.debug("FeedbackValidator NER fallback notice: %s", exc)
 
         return []
 

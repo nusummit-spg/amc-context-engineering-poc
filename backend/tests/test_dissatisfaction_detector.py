@@ -112,6 +112,47 @@ def test_extractor_claim_complete(extractor):
         original_query="What is the NAV of Axis Bluechip?"
     )
     assert claim is not None
+    assert claim.entity_name == "Axis Bluechip"
     assert claim.attribute == "NAV"
     assert claim.asserted_value == "64.31"
     assert claim.rejected_value == "64.18"
+
+
+def test_extractor_spacy_org_isin_response_fallback_and_acronym_guard(extractor):
+    # Company / AMC entity via spaCy en_core_web_sm ORG
+    claim_org = extractor.extract_claim(
+        feedback_text="The return should be 19.2% instead of 18.2%.",
+        original_response="The 5-year return is 18.2%.",
+        original_query="What is the 5-year profit CAGR of Nippon Life India Asset Management?",
+    )
+    assert claim_org is not None
+    assert claim_org.entity_name == "Nippon Life India Asset Management"
+    assert claim_org.attribute == "RETURN"
+    assert claim_org.asserted_value == "19.2"
+    assert claim_org.rejected_value == "18.2"
+
+    # ISIN entity extraction
+    claim_isin = extractor.extract_claim(
+        feedback_text="TER is 0.82% not 0.75%",
+        original_query="What is the TER of INF846K01DP5?",
+    )
+    assert claim_isin is not None
+    assert claim_isin.entity_id == "INF846K01DP5"
+    assert claim_isin.entity_name == "INF846K01DP5"
+
+    # Entity only present in original_response (e.g. pronoun follow-up)
+    claim_resp = extractor.extract_claim(
+        feedback_text="It should be 1.05%",
+        original_response="The expense ratio of HDFC Top 100 Fund is 1.65%.",
+        original_query="What is the expense ratio?",
+    )
+    assert claim_resp is not None
+    assert claim_resp.entity_name == "HDFC Top 100 Fund"
+
+    # Financial acronyms must not be misclassified as entity names
+    claim_no_ent = extractor.extract_claim(
+        feedback_text="CAGR should be 15%",
+        original_query="What is the CAGR and ROE?",
+    )
+    assert claim_no_ent is not None
+    assert claim_no_ent.entity_name is None

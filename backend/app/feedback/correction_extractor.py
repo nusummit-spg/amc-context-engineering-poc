@@ -15,7 +15,7 @@ from user correction feedback using domain vocabulary, regex heuristics, and spa
 from dataclasses import dataclass
 import logging
 import re
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("app.feedback.correction_extractor")
 
@@ -84,7 +84,9 @@ class CorrectionExtractor:
         "aum", "assets under management", "average aum", "corpus", "fund size",
         "exit load", "redemption charge", "exit fee",
         "minimum investment", "min investment", "minimum amount",
-        "sharpe ratio", "alpha", "beta", "risk grade", "risk category", "benchmark",
+        "sharpe", "sharpe ratio", "alpha", "beta", "risk grade", "risk category", "benchmark",
+        "cagr", "roe", "roce", "pat", "eps", "ebitda", "ebit", "return", "returns", "dividend yield",
+        "fund", "scheme", "etf", "plan",
         "sebi", "amfi", "rbi",
     }
 
@@ -95,6 +97,16 @@ class CorrectionExtractor:
         r"Motilal\s+Oswal|Bandhan|HSBC|Edelweiss|PGIM|Union|Baroda|JM|LIC|NuSummit)"
         r"(?:\s+[A-Za-z0-9&\-]+){1,7}?\s+(?:Fund|Scheme|ETF|Plan))\b",
         re.IGNORECASE,
+    )
+
+    _ISIN_REGEX = re.compile(r"\b(IN[EF][A-Z0-9]{9})\b")
+
+    _AMC_SHORT_REGEX = re.compile(
+        r"\b((?i:HDFC|Axis|SBI|ICICI(?:\s+Prudential)?|Mirae(?:\s+Asset)?|Kotak(?:\s+Mahindra)?|"
+        r"Nippon(?:\s+India)?|Aditya\s+Birla(?:\s+Sun\s+Life)?|ABSL|UTI|Tata|Parag\s+Parikh|"
+        r"PPFAS|Quant|DSP|Franklin(?:\s+Templeton)?|Canara(?:\s+Robeco)?|Sundaram|Invesco|"
+        r"Motilal\s+Oswal|Bandhan|HSBC|Edelweiss|PGIM|Union|Baroda|JM|LIC|NuSummit)"
+        r"(?:\s+(?!(?:TER|NAV|AUM|CAGR|ROE|ROCE|PAT|EPS|EBITDA|EBIT|Alpha|Beta|FY\d+)\b)[A-Z0-9][A-Za-z0-9&\-]*){1,4})\b"
     )
 
     _NON_VALUE_NUMBER_REGEX = re.compile(
@@ -190,10 +202,20 @@ class CorrectionExtractor:
                 logger.debug("spaCy extraction error: %s", exc)
 
         # 3. Fallback regex pattern for capitalized Fund / Asset names
-        pattern = r'\b([A-Z][A-Za-z0-9]+(?:\s+[A-Z0-9][A-Za-z0-9]+){1,5}\s+(?:Fund|Scheme|ETF))\b'
+        pattern = r'\b([A-Z][A-Za-z0-9]+(?:\s+[A-Z0-9][A-Za-z0-9]+){1,5}\s+(?:Fund|Scheme|ETF|Plan))\b'
         match = re.search(pattern, text)
         if match and not self._is_non_entity_phrase(match.group(1)):
             return match.group(1).strip()
+
+        # 4. Explicit ISIN identifier fallback
+        isin_match = self._ISIN_REGEX.search(text)
+        if isin_match:
+            return isin_match.group(1)
+
+        # 5. Short AMC + capitalized scheme name fallback (e.g. "Axis Bluechip", "HDFC Top 100")
+        short_match = self._AMC_SHORT_REGEX.search(text)
+        if short_match and not self._is_non_entity_phrase(short_match.group(1)):
+            return short_match.group(1).strip()
         return None
 
     def extract_claim(
@@ -269,8 +291,18 @@ class CorrectionExtractor:
                     asserted_value = text_match_b.group(1).strip()
                     rejected_value = text_match_b.group(2).strip()
 
-        # Entity extraction from original query or feedback
-        entity_name = self._extract_entity(original_query) or self._extract_entity(feedback_text)
+        # Entity extraction from original query, feedback, or original response
+        entity_name = (
+            self._extract_entity(original_query)
+            or self._extract_entity(feedback_text)
+            or self._extract_entity(original_response)
+        )
+        isin_match = (
+            self._ISIN_REGEX.search(original_query or "")
+            or self._ISIN_REGEX.search(feedback_text or "")
+            or self._ISIN_REGEX.search(original_response or "")
+        )
+        entity_id = isin_match.group(1) if isin_match else None
 
         # Confidence calculation
         confidence = 0.5
@@ -284,7 +316,7 @@ class CorrectionExtractor:
             confidence += 0.05
 
         return StructuredClaim(
-            entity_id=None,
+            entity_id=entity_id,
             entity_name=entity_name,
             attribute=attribute,
             asserted_value=asserted_value,
@@ -292,3 +324,109 @@ class CorrectionExtractor:
             raw_text=feedback_text,
             confidence=min(round(confidence, 2), 1.0)
         )
+
+
+def resolve_entity_fallback(
+    feedback_text: str = "",
+    original_query: str = "",
+    original_response: str = "",
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve an entity identifier and display name using FeedbackNERPipeline and FundNameMatcher."""
+    try:
+        from app.feedback.ner_pipeline import get_ner_pipeline
+
+        ner = get_ner_pipeline()
+        for source_text in (original_query, feedback_text, original_response):
+            clean_text = (source_text or "").strip()
+            if not clean_text:
+                continue
+            candidates = ner._extract_entities(clean_text)
+            for cand in candidates:
+                res = ner.matcher.resolve(cand)
+                if res and not res.get("ambiguous") and res.get("isin"):
+                    return res["isin"], res.get("fund_name") or cand
+            if candidates:
+                return candidates[0], candidates[0]
+    except Exception as exc:
+        logger.debug("Feedback entity fallback notice: %s", exc)
+    return None, None
+
+
+def extract_claim_with_fallback(
+    feedback_text: str,
+    original_response: str = "",
+    original_query: str = "",
+    extractor: Optional[CorrectionExtractor] = None,
+) -> Optional[Dict[str, Any]]:
+    """Extract a structured claim dict via CorrectionExtractor with FeedbackNERPipeline fallback."""
+    if not feedback_text or not str(feedback_text).strip():
+        return None
+
+    active_extractor = extractor or CorrectionExtractor()
+    extracted = active_extractor.extract_claim(
+        feedback_text=feedback_text,
+        original_response=original_response,
+        original_query=original_query,
+    )
+
+    claim: Optional[Dict[str, Any]] = None
+    if extracted:
+        claim = {
+            "entity_id": extracted.entity_id or extracted.entity_name,
+            "entity_name": extracted.entity_name or extracted.entity_id,
+            "attribute": extracted.attribute,
+            "asserted_value": extracted.asserted_value,
+            "rejected_value": extracted.rejected_value,
+            "confidence": extracted.confidence,
+            "source": "correction_extractor",
+        }
+
+    if claim is None or not (claim.get("entity_id") or claim.get("entity_name")):
+        try:
+            from app.feedback.ner_pipeline import get_ner_pipeline
+
+            ner = get_ner_pipeline()
+            ner_claim = ner.extract_structured_claim(
+                feedback_text=feedback_text,
+                original_query=original_query or None,
+                original_response=original_response or None,
+            )
+            if ner_claim:
+                eid = ner_claim.resolved_entity_id or (
+                    ner_claim.entity_candidates[0] if ner_claim.entity_candidates else None
+                )
+                ename = ner_claim.resolved_entity_name or eid
+                if claim is None:
+                    claim = {
+                        "entity_id": eid,
+                        "entity_name": ename,
+                        "attribute": ner_claim.attribute,
+                        "asserted_value": ner_claim.asserted_value,
+                        "rejected_value": ner_claim.rejected_value,
+                        "confidence": ner_claim.confidence,
+                        "source": "ner_pipeline",
+                    }
+                else:
+                    if eid or ename:
+                        claim["entity_id"] = eid or ename
+                        claim["entity_name"] = ename or eid
+                    if not claim.get("attribute") and ner_claim.attribute:
+                        claim["attribute"] = ner_claim.attribute
+                    if claim.get("asserted_value") is None and ner_claim.asserted_value is not None:
+                        claim["asserted_value"] = ner_claim.asserted_value
+                    if claim.get("rejected_value") is None and ner_claim.rejected_value is not None:
+                        claim["rejected_value"] = ner_claim.rejected_value
+        except Exception as exc:
+            logger.debug("Feedback NER pipeline fallback notice: %s", exc)
+
+    if claim is not None and not (claim.get("entity_id") or claim.get("entity_name")):
+        eid, ename = resolve_entity_fallback(
+            feedback_text=feedback_text,
+            original_query=original_query,
+            original_response=original_response,
+        )
+        if eid or ename:
+            claim["entity_id"] = eid or ename
+            claim["entity_name"] = ename or eid
+
+    return claim

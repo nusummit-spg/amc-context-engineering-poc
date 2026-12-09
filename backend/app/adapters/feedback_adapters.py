@@ -180,26 +180,38 @@ class AMCDatabaseAdapter(AbstractDatabaseAdapter):
                 if has_corr_cat or has_corr_text:
                     feedback_type = dm.FeedbackType.CORRECTION
 
+            eff_query_text = row.query_text or ""
+            eff_response_text = row.response_text or ""
+            if not eff_query_text or not eff_response_text:
+                qe_ctx = (
+                    session.query(QueryEvidence)
+                    .filter(QueryEvidence.response_id == row.response_id)
+                    .first()
+                )
+                if qe_ctx:
+                    eff_query_text = eff_query_text or (qe_ctx.query_text or "")
+                    eff_response_text = eff_response_text or _extract_response_text(qe_ctx.synthesis_output_json)
+
             entity_name = None
             corrections = None
             if feedback_type == dm.FeedbackType.CORRECTION and row.feedback_text:
                 try:
-                    from app.feedback.correction_extractor import CorrectionExtractor
-                    extractor = CorrectionExtractor()
-                    claim = extractor.extract_claim(
+                    from app.feedback.correction_extractor import extract_claim_with_fallback
+                    claim = extract_claim_with_fallback(
                         feedback_text=row.feedback_text,
-                        original_response=row.response_text or "",
-                        original_query=row.query_text or "",
+                        original_response=eff_response_text,
+                        original_query=eff_query_text,
                     )
                     if claim:
-                        entity_name = claim.entity_name
+                        entity_name = claim.get("entity_name") or claim.get("entity_id")
                         corrections = {
-                            "entity_id": claim.entity_id or claim.entity_name,
-                            "entity_name": claim.entity_name,
-                            "attribute": claim.attribute,
-                            "asserted_value": claim.asserted_value,
-                            "rejected_value": claim.rejected_value,
-                            "confidence": claim.confidence,
+                            "entity_id": claim.get("entity_id") or claim.get("entity_name"),
+                            "entity_name": claim.get("entity_name") or claim.get("entity_id"),
+                            "attribute": claim.get("attribute"),
+                            "asserted_value": claim.get("asserted_value"),
+                            "rejected_value": claim.get("rejected_value"),
+                            "confidence": claim.get("confidence"),
+                            "source": claim.get("source"),
                         }
                     else:
                         corrections = {
@@ -217,11 +229,29 @@ class AMCDatabaseAdapter(AbstractDatabaseAdapter):
                     "categories": row.selected_categories or [],
                 }
 
-            if not entity_name and row.query_text:
+            if not entity_name and (eff_query_text or eff_response_text):
                 try:
-                    from app.feedback.correction_extractor import CorrectionExtractor
+                    from app.feedback.correction_extractor import (
+                        CorrectionExtractor,
+                        resolve_entity_fallback,
+                    )
                     extractor = CorrectionExtractor()
-                    entity_name = extractor._extract_entity(row.query_text)
+                    entity_name = (
+                        extractor._extract_entity(eff_query_text)
+                        or extractor._extract_entity(eff_response_text)
+                    )
+                    entity_id_fallback = None
+                    if not entity_name:
+                        entity_id_fallback, entity_name = resolve_entity_fallback(
+                            feedback_text=row.feedback_text or "",
+                            original_query=eff_query_text,
+                            original_response=eff_response_text,
+                        )
+                    if (entity_id_fallback or entity_name) and isinstance(corrections, dict) and (
+                        "attribute" in corrections or "asserted_value" in corrections
+                    ):
+                        corrections["entity_id"] = corrections.get("entity_id") or entity_id_fallback or entity_name
+                        corrections["entity_name"] = corrections.get("entity_name") or entity_name or entity_id_fallback
                 except Exception:
                     pass
 

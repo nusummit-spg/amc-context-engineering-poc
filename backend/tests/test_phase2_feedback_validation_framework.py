@@ -486,3 +486,95 @@ async def test_failed_validation_updates_pre_registered_provisional_patch_proven
     assert stored is not None
     assert stored.provenance["feedback_validation_status"] == "FAILED"
     assert stored.provenance["rejection_reason"]
+
+
+@pytest.mark.asyncio
+async def test_stage1_backfills_missing_entity_from_ner_and_query_context():
+    validator = FeedbackValidator()
+
+    # 1. Partial claim in correction_claims missing entity_id/entity_name should be backfilled via NER fallback
+    rec_partial = _make_record(
+        evidence={
+            "query_text": "What were Tata Consultancy Services (TCS) FY2024 revenue, net profit, and operating margin?",
+            "feedback_text": "The return should be 19.0% instead of 18.4%.",
+            "correction_claims": [
+                {"entity_id": None, "entity_name": None, "attribute": "RETURN", "asserted_value": "19.0"}
+            ],
+        }
+    )
+    with patch.object(validator._extractor, "_extract_entity", return_value=None):
+        res_backfilled = await validator._validate_syntax(rec_partial, None)
+    assert res_backfilled.passed is True
+    assert res_backfilled.entity_present is True
+    assert rec_partial.dissatisfaction_evidence_json["correction_claims"][0]["entity_id"] is None  # original dict untouched
+    # Ensure context claims got resolved
+    ctx = validator._gather_context(rec_partial, None)
+    with patch.object(validator._extractor, "_extract_entity", return_value=None):
+        claims = validator._try_extract_claims(ctx)
+    assert len(claims) == 1
+    assert claims[0]["entity_name"]
+
+    # 2. Empty correction_claims: when CorrectionExtractor yields entity_name=None, falls back to FeedbackNERPipeline
+    rec_fallback = _make_record(
+        evidence={
+            "query_text": "What is the NAV of Axis Bluechip Fund?",
+            "feedback_text": "NAV should be 64.31 not 64.18",
+        }
+    )
+    with patch.object(validator._extractor, "_extract_entity", return_value=None):
+        res_fallback = await validator._validate_syntax(rec_fallback, None)
+    assert res_fallback.passed is True
+    assert res_fallback.entity_present is True
+
+
+def test_amc_database_adapter_backfills_entity_from_query_evidence_and_ner():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.adapters.feedback_adapters import AMCDatabaseAdapter
+    from app.core.database import Base
+    from app.schemas.chat_sessions_table import ChatSession
+    from app.schemas.query_evidence_table import QueryEvidence
+    from app.schemas.response_feedback_table import ResponseFeedback
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    TestingSessionLocal = sessionmaker(bind=engine)
+
+    with TestingSessionLocal() as session:
+        session.add(ChatSession(session_id="sess_ent_1", user_id="reviewer_1"))
+        session.add(
+            QueryEvidence(
+                response_id="resp_ent_1",
+                session_id="sess_ent_1",
+                user_id="reviewer_1",
+                query_text="What is the 5-year profit CAGR of Nippon Life India Asset Management?",
+                assembled_context_json=[],
+                synthesis_output_json={"answer": "The 5-year return is 18.2%."},
+                retrieval_mode="hybrid",
+            )
+        )
+        session.add(
+            ResponseFeedback(
+                feedback_id="fb_ent_1",
+                response_id="resp_ent_1",
+                interaction_id="int_ent_1",
+                session_id="sess_ent_1",
+                turn_number=1,
+                query_text=None,  # intentionally omitted on feedback row to test QueryEvidence lookup
+                actor_id="reviewer_1",
+                selected_categories=["F08"],
+                feedback_text="The return should be 19.2% instead of 18.2%.",
+                created_at="2026-12-09T08:00:00+00:00",
+                updated_at="2026-12-09T08:00:00+00:00",
+            )
+        )
+        session.commit()
+
+    adapter = AMCDatabaseAdapter(session_factory=TestingSessionLocal)
+    fb_record = adapter.fetch_feedback_record("fb_ent_1")
+    assert fb_record.entity_name == "Nippon Life India Asset Management"
+    assert isinstance(fb_record.corrections, dict)
+    assert fb_record.corrections["entity_name"] == "Nippon Life India Asset Management"
+    assert fb_record.corrections["attribute"] == "RETURN"
+    assert fb_record.corrections["asserted_value"] == "19.2"
+    assert fb_record.corrections["rejected_value"] == "18.2"
