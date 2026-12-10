@@ -35,7 +35,9 @@ from sqlalchemy.orm import Session
 # _db_adapter = AMCDatabaseAdapter(session_factory=SessionLocal)
 # _evidence_adapter = AMCEvidenceAdapter(session_factory=SessionLocal)
 import os
+from datetime import timezone
 from app.core.database import SessionLocal
+from app.schemas.models import LifecycleStatus
 from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
 from app.services.repair_service import process_unified_record_for_repair_sync
 from app.core.logging import (
@@ -183,6 +185,30 @@ def trigger_feedback_loop(
                     local_db.commit()
             except Exception as fb_sync_err:
                 logger.debug("ResponseFeedback reverse reference sync notice: %s", fb_sync_err)
+            
+            # Run self-evaluation to determine if repair should be triggered based on validation outcome
+            # This allows the system to open repair if graph/FAISS failed during validation
+            from app.validation.self_evaluator import FeedbackSelfEvaluator
+            evaluator = FeedbackSelfEvaluator()
+            eval_result = await evaluator.evaluate_and_update_repair(record, db=local_db)
+            
+            # Update the record with self-evaluation decision
+            record.repair = eval_result.repair
+            record.repair_target = eval_result.repair_target
+            record.lifecycle_status = (
+                LifecycleStatus.OPEN if eval_result.repair else LifecycleStatus.RESOLVED
+            )
+            record.updated_at = datetime.now(timezone.utc).isoformat()
+            local_db.commit()
+            
+            log_step_info(
+                logger,
+                "SELF_EVALUATION_COMPLETE",
+                "Self-evaluation for response %s: repair=%s, target=%s, status=%s, reason=%s",
+                response_id, eval_result.repair, eval_result.repair_target,
+                eval_result.validation_result.get("feedback_validation_status"),
+                eval_result.decision_reason
+            )
             
             # Guard against idle/satisfied passive timer expirations or positive feedback generating bogus repairs
             should_run_repair = bool(process_repair and record.repair)
