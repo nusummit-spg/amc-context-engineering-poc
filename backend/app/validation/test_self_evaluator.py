@@ -442,6 +442,50 @@ class TestFeedbackSelfEvaluator:
         assert result.repair_target == RepairTarget.GRAPH.value
         assert "Generic" in result.decision_reason or "Entity not found" in result.decision_reason
 
+    @pytest.mark.asyncio
+    async def test_missing_or_generic_entity_reason_and_null_alignment_safe(self):
+        """Explicit missing_or_generic_entity reason and null alignment_score are handled safely."""
+        evaluator = FeedbackSelfEvaluator()
+        mock_record = self._create_mock_record(root_cause=RootCause.GRAPH)
+        mock_db = MagicMock()
+
+        mock_validation_result = {
+            "is_valid": True,
+            "requires_human_review": True,
+            "confidence_in_validation": 0.8,
+            "rejection_reason": None,
+            "review_reason": "missing_or_generic_entity",
+            "feedback_validation_status": "REQUIRES_HUMAN_REVIEW",
+            "validation_details": {
+                "syntactic": {"passed": True},
+                "semantic": {"requires_review": True, "rejected": False},
+                "factual": {
+                    "is_consistent": False,
+                    "severity": "MEDIUM",
+                    "reason": "missing_or_generic_entity",
+                    "entity_exists": False,
+                },
+                "canonical": {"alignment_score": None, "dependency_unavailable": False},
+            },
+        }
+
+        result = await evaluator.evaluate_and_update_repair(
+            mock_record, mock_db, validation_result=mock_validation_result
+        )
+
+        assert result.repair is True
+        assert result.repair_target == RepairTarget.GRAPH.value
+        assert "Missing/generic entity" in result.decision_reason
+
+    def test_validation_package_exports_validator_and_self_evaluator(self):
+        """app.validation.__all__ keeps FeedbackValidator alongside self-evaluator exports."""
+        import app.validation as validation_pkg
+
+        assert "FeedbackValidator" in validation_pkg.__all__
+        assert "FeedbackSelfEvaluator" in validation_pkg.__all__
+        assert hasattr(validation_pkg, "FeedbackValidator")
+        assert hasattr(validation_pkg, "FeedbackSelfEvaluator")
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -34,8 +34,10 @@ from sqlalchemy.orm import Session
 # _config = FeedbackLoopConfig()
 # _db_adapter = AMCDatabaseAdapter(session_factory=SessionLocal)
 # _evidence_adapter = AMCEvidenceAdapter(session_factory=SessionLocal)
+import asyncio
+import concurrent.futures
 import os
-from datetime import timezone
+from datetime import datetime, timezone
 from app.core.database import SessionLocal
 from app.schemas.models import LifecycleStatus
 from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
@@ -77,6 +79,16 @@ except ImportError as _fb_import_err:
             "FEEDBACK_LOOP_REQUIRED is set but the feedback_loop package is not "
             "installed. Install it or unset FEEDBACK_LOOP_REQUIRED."
         ) from _fb_import_err
+
+def _run_coro_sync(coro):
+    """Execute a coroutine synchronously, even if an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
 
 def trigger_feedback_loop(
     feedback_id: str,
@@ -186,29 +198,38 @@ def trigger_feedback_loop(
             except Exception as fb_sync_err:
                 logger.debug("ResponseFeedback reverse reference sync notice: %s", fb_sync_err)
             
-            # Run self-evaluation to determine if repair should be triggered based on validation outcome
-            # This allows the system to open repair if graph/FAISS failed during validation
-            from app.validation.self_evaluator import FeedbackSelfEvaluator
-            evaluator = FeedbackSelfEvaluator()
-            eval_result = await evaluator.evaluate_and_update_repair(record, db=local_db)
-            
-            # Update the record with self-evaluation decision
-            record.repair = eval_result.repair
-            record.repair_target = eval_result.repair_target
-            record.lifecycle_status = (
-                LifecycleStatus.OPEN if eval_result.repair else LifecycleStatus.RESOLVED
-            )
-            record.updated_at = datetime.now(timezone.utc).isoformat()
-            local_db.commit()
-            
-            log_step_info(
-                logger,
-                "SELF_EVALUATION_COMPLETE",
-                "Self-evaluation for response %s: repair=%s, target=%s, status=%s, reason=%s",
-                response_id, eval_result.repair, eval_result.repair_target,
-                eval_result.validation_result.get("feedback_validation_status"),
-                eval_result.decision_reason
-            )
+            # Run self-evaluation on passive feedback to determine if repair should be triggered
+            # based on validation outcome (e.g., open repair if graph/FAISS failed, resolve idle records)
+            if source == "passive":
+                from app.validation.self_evaluator import FeedbackSelfEvaluator
+
+                evaluator = FeedbackSelfEvaluator()
+                eval_result = _run_coro_sync(
+                    evaluator.evaluate_and_update_repair(record, db=local_db)
+                )
+
+                # Update the record with self-evaluation decision
+                record.repair = eval_result.repair
+                record.repair_target = eval_result.repair_target
+                record.lifecycle_status = (
+                    LifecycleStatus.OPEN.value
+                    if eval_result.repair
+                    else LifecycleStatus.RESOLVED.value
+                )
+                record.updated_at = datetime.now(timezone.utc).isoformat()
+                local_db.commit()
+                local_db.refresh(record)
+
+                log_step_info(
+                    logger,
+                    "SELF_EVALUATION_COMPLETE",
+                    "Self-evaluation for response %s: repair=%s, target=%s, status=%s, reason=%s",
+                    response_id,
+                    eval_result.repair,
+                    eval_result.repair_target,
+                    eval_result.validation_result.get("feedback_validation_status"),
+                    eval_result.decision_reason,
+                )
             
             # Guard against idle/satisfied passive timer expirations or positive feedback generating bogus repairs
             should_run_repair = bool(process_repair and record.repair)
@@ -244,7 +265,6 @@ def trigger_feedback_loop(
                 )
                 try:
                     # Import here to avoid circular imports
-                    import asyncio
                     from app.services.repair_integration import trigger_repair_on_feedback
                     
                     # Run async repair trigger safely

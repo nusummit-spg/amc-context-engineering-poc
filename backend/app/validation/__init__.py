@@ -42,6 +42,7 @@ __all__ = [
     "CANONICAL_ALIGNMENT_THRESHOLD",
     "CanonicalCrossRefResult",
     "FeedbackSelfEvaluator",
+    "FeedbackValidator",
     "FactualConsistencyResult",
     "SelfEvaluationResult",
     "SemanticValidationResult",

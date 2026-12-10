@@ -20,11 +20,12 @@ Decision Rules:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
 
-from app.schemas.models import LifecycleStatus, RepairTarget
+from app.schemas.models import RepairTarget
 from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
 from app.validation.feedback_validator import (
     CANONICAL_ALIGNMENT_THRESHOLD,
@@ -32,7 +33,7 @@ from app.validation.feedback_validator import (
     validate_feedback_correctness,
 )
 
-logger = __import__("logging").getLogger("app.validation.self_evaluator")
+logger = logging.getLogger("app.validation.self_evaluator")
 
 
 @dataclass
@@ -110,44 +111,47 @@ class FeedbackSelfEvaluator:
         
         # NON-CRITICAL: Requires review - check for data issues that repair can fix
         elif requires_review:
+            alignment_score = canonical.get("alignment_score")
+            if alignment_score is None:
+                alignment_score = 1.0
+
             # Check factual stage for Neo4j issues
             if factual.get("dependency_unavailable"):
                 should_repair = True
                 repair_target = RepairTarget.GRAPH.value
                 decision_reason.append("Neo4j dependency unavailable - graph repair needed")
-            
+
             # Check canonical stage for FAISS issues
             elif canonical.get("dependency_unavailable"):
                 should_repair = True
                 repair_target = RepairTarget.VECTOR.value
                 decision_reason.append("FAISS dependency unavailable - vector repair needed")
-            
+
             # Check canonical alignment score (below threshold means data mismatch)
-            elif canonical.get("alignment_score", 1.0) < CANONICAL_ALIGNMENT_THRESHOLD:
+            elif alignment_score < CANONICAL_ALIGNMENT_THRESHOLD:
                 should_repair = True
                 repair_target = RepairTarget.VECTOR.value
-                alignment_score = canonical.get("alignment_score", 0.0)
                 decision_reason.append(
                     f"Low FAISS alignment score ({alignment_score:.2f}) - vector update needed"
                 )
-            
-            # Check factual stage for entity issues (not found, stale, generic)
-            elif factual.get("entity_exists") == False:
-                should_repair = True
-                repair_target = RepairTarget.GRAPH.value
-                decision_reason.append("Entity not found in graph - graph repair needed")
-            
-            elif factual.get("temporal_valid") == False:
-                should_repair = True
-                repair_target = RepairTarget.GRAPH.value
-                decision_reason.append("Canonical data is stale - graph update needed")
-            
+
             # Generic entity issue - requires graph repair to add specific entity
-            elif factual.get("entity_exists") == False:
+            elif factual.get("reason") == "missing_or_generic_entity":
                 should_repair = True
                 repair_target = RepairTarget.GRAPH.value
                 decision_reason.append("Missing/generic entity - graph repair needed")
-            
+
+            # Check factual stage for entity issues (not found, stale)
+            elif factual.get("entity_exists") is False:
+                should_repair = True
+                repair_target = RepairTarget.GRAPH.value
+                decision_reason.append("Entity not found in graph - graph repair needed")
+
+            elif factual.get("temporal_valid") is False:
+                should_repair = True
+                repair_target = RepairTarget.GRAPH.value
+                decision_reason.append("Canonical data is stale - graph update needed")
+
             else:
                 decision_reason.append("Requires human review - no automatic repair trigger")
         
