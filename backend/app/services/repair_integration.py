@@ -21,7 +21,7 @@ End-to-end flow:
 """
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Dict, List, Optional
 import uuid
@@ -1028,9 +1028,151 @@ def get_repair_integration() -> RepairEngineIntegration:
     return _repair_integration
 
 
+async def _handle_canonical_source_resync(
+    record: UnifiedEvaluationRecord,
+    db: Optional[Session],
+    remediation_plan: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Create a deduplicated canonical-source resync proposal + outbox job for stale passive turns."""
+    is_resync = isinstance(remediation_plan, dict) and remediation_plan.get("action") == "canonical_source_resync"
+    if not is_resync:
+        raw_route = getattr(record, "entry_route", None)
+        entry_route = str(raw_route.value if hasattr(raw_route, "value") else (raw_route or "")).lower()
+        raw_det = getattr(record, "deterministic_results", None)
+        det = raw_det if isinstance(raw_det, list) else []
+        c02_failed = any(
+            isinstance(r, dict)
+            and str(r.get("rule_id") or "").upper() == "C02_SOURCE_CURRENCY"
+            and str(r.get("verdict") or "").upper() == "FAIL"
+            for r in det
+        )
+        if entry_route != "automatic" or not c02_failed:
+            return None
+
+    if db is None:
+        return {"success": False, "reason": "db_session_required_for_source_resync"}
+
+    from amc_publication.vector_bridge28 import verified_mode
+    from app.evaluation.evidence_pack import build_evidence_pack_from_query_evidence
+    from app.schemas.query_evidence_table import QueryEvidence
+    from app.schemas.repair_proposals import RepairProposal
+    from app.services.outbox_processor import create_outbox_event
+
+    doc_ids: List[str] = list((remediation_plan or {}).get("affected_document_ids") or [])
+    entities: List[str] = list((remediation_plan or {}).get("affected_entities") or [])
+    tenant_id = "default"
+
+    qe = db.query(QueryEvidence).filter(QueryEvidence.response_id == record.response_id).first()
+    if qe:
+        pack = build_evidence_pack_from_query_evidence(qe)
+        if not doc_ids:
+            doc_ids = list(pack.get("document_ids") or [])
+        if not entities:
+            for k in ("entity_id", "entity_name"):
+                if pack.get(k):
+                    entities.append(str(pack[k]))
+        tenant_id = pack.get("tenant_id") or getattr(qe, "tenant_id", None) or "default"
+
+    if not doc_ids:
+        doc_ids = [f"doc_{record.response_id}"]
+
+    doc_set = set(str(d) for d in doc_ids)
+    # Deduplicate across open/queued vector proposals touching any of the same documents
+    open_props = (
+        db.query(RepairProposal)
+        .filter(
+            RepairProposal.proposal_type == "vector",
+            RepairProposal.status.in_(["pending", "approved", "queued"]),
+        )
+        .all()
+    )
+    for existing in open_props:
+        existing_docs = set(str(d) for d in (existing.document_ids or []))
+        if existing.unified_record_ref == record.response_id or (doc_set and existing_docs and doc_set.issubset(existing_docs)):
+            log_step_info(
+                logger,
+                "RESYNC_DEDUPLICATED",
+                "Reusing existing source-resync proposal %s for response %s (docs=%s)",
+                existing.proposal_id,
+                record.response_id,
+                sorted(doc_set),
+            )
+            return {
+                "success": True,
+                "response_id": record.response_id,
+                "proposal_id": existing.proposal_id,
+                "patches_created": [],
+                "patches_failed": [],
+                "errors": [],
+                "deduplicated": True,
+                "remediation_action": "canonical_source_resync",
+            }
+
+    can_auto_queue = verified_mode() == "off"
+    proposal_id = f"prop_{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    proposal = RepairProposal(
+        proposal_id=proposal_id,
+        unified_record_ref=record.response_id,
+        proposal_type="vector",
+        entity_id=entities[0] if entities else None,
+        attribute="source_currency",
+        corrected_value="canonical_resync",
+        document_ids=doc_ids,
+        reindex_required=True,
+        confidence=0.90,
+        status="approved" if can_auto_queue else "pending",
+        reviewed_at=now_iso if can_auto_queue else None,
+        reviewed_by="passive_resync_policy" if can_auto_queue else None,
+    )
+    db.add(proposal)
+    db.flush()
+
+    event_id = None
+    if can_auto_queue:
+        evt = create_outbox_event(
+            db=db,
+            aggregate_type="repair_proposal",
+            aggregate_id=proposal_id,
+            event_type="SOURCE_RESYNC_REQUIRED",
+            payload={
+                "proposal_id": proposal_id,
+                "response_id": record.response_id,
+                "document_ids": doc_ids,
+                "entity_ids": entities,
+                "tenant_id": tenant_id,
+                "dedup_key": (remediation_plan or {}).get("dedup_key"),
+            },
+        )
+        event_id = evt.event_id
+
+    db.commit()
+    log_step_info(
+        logger,
+        "SOURCE_RESYNC_QUEUED",
+        "Created canonical source-resync proposal %s (status=%s, docs=%s, outbox=%s)",
+        proposal_id,
+        proposal.status,
+        doc_ids,
+        event_id,
+    )
+    return {
+        "success": True,
+        "response_id": record.response_id,
+        "proposal_id": proposal_id,
+        "outbox_event_id": event_id,
+        "document_ids": doc_ids,
+        "patches_created": [],
+        "patches_failed": [],
+        "errors": [],
+        "remediation_action": "canonical_source_resync",
+    }
+
+
 async def trigger_repair_on_feedback(
     record: UnifiedEvaluationRecord,
-    db: Optional[Session] = None
+    db: Optional[Session] = None,
+    remediation_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Public API to trigger repair engine when feedback creates a unified record.
 
@@ -1055,6 +1197,10 @@ async def trigger_repair_on_feedback(
     if not record.repair:
         logger.debug("Record doesn't require repair, skipping")
         return {"success": False, "reason": "repair_not_flagged"}
+
+    resync_result = await _handle_canonical_source_resync(record, db, remediation_plan)
+    if resync_result is not None:
+        return resync_result
 
     integration = get_repair_integration()
 

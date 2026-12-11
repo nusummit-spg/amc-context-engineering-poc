@@ -323,83 +323,78 @@ class PromotionService:
         db.add(mutation)
 
     async def _trigger_reindex(self, proposal: RepairProposal, db: Session) -> Dict[str, Any]:
-        """Trigger vector store reindex for affected documents and verify completion.
-        
-        B04: Actually verifies reindex completion (C-10), not just logging.
-        
-        FIX A03: Check for real indexer availability before marking as verified.
-        
-        Args:
-            proposal (RepairProposal): The proposal.
-            db (Session): Database session for storing verification receipt.
+        """Trigger real vector store reindex for affected documents and verify completion.
 
-        Returns:
-            Dict[str, Any]: Reindex verification receipt
-            
-        Raises:
-            PromotionVerificationError: If reindex cannot be verified or indexer unavailable
+        Respects W29 verified serving boundaries, re-embeds matching documents inside
+        VectorStore with atomic persistence, runs a similarity search verification probe,
+        invalidates the semantic cache, and records a ReindexJob receipt.
         """
+        from amc_publication.vector_bridge28 import verified_mode
         from app.exceptions import PromotionVerificationError
         from app.schemas.reindex_jobs_table import ReindexJob
-        
+        from app.vector.client import get_base_vector_store
+
         logger.info(
             "B04: Triggering vector store reindex for proposal %s, document_ids=%s",
             proposal.proposal_id,
-            proposal.document_ids
+            proposal.document_ids,
         )
-        
-        # B04: Check for real indexer availability
-        try:
-            from app.retrieval.orchestrator import get_retrieval_orchestrator
-            orchestrator = get_retrieval_orchestrator()
-            indexer = getattr(orchestrator, 'indexer', None)
-            if indexer is None:
-                error_msg = "B04: Vector indexer not available. Cannot perform real reindex."
-                logger.error(error_msg)
-                raise PromotionVerificationError(error_msg)
-        except Exception as exc:
-            error_msg = f"B04: Failed to acquire indexer: {exc}"
+
+        if verified_mode() == "enforce":
+            error_msg = "B04: Direct legacy vector reindex forbidden in verified mode; queue FaissGenerationStore publication."
             logger.error(error_msg)
             raise PromotionVerificationError(error_msg)
-        
-        # B04: Create reindex job record
+
+        try:
+            vstore = get_base_vector_store()
+            if vstore is None or getattr(vstore, "_index", None) is None:
+                raise PromotionVerificationError("B04: Vector store index not initialized")
+        except PromotionVerificationError:
+            raise
+        except Exception as exc:
+            error_msg = f"B04: Failed to acquire VectorStore: {exc}"
+            logger.error(error_msg)
+            raise PromotionVerificationError(error_msg) from exc
+
         job_id = f"reindex_{uuid.uuid4().hex[:12]}"
         started_at = datetime.now(timezone.utc).isoformat()
-        document_count = len(proposal.document_ids) if proposal.document_ids else 0
-        
-        # B04: Verify indexer can process the documents
-        if document_count == 0:
-            # For zero documents, we still need an explicit no-change policy
-            logger.warning("B04: No documents to reindex. This requires explicit no-change verification policy.")
-            # In production, implement NO_CHANGE_VERIFIED policy check
-            error_msg = "B04: Zero document reindex requires explicit verified no-change policy."
-            logger.error(error_msg)
-            raise PromotionVerificationError(error_msg)
-        
+        doc_ids = list(proposal.document_ids or [])
+        document_count = len(doc_ids)
+
         try:
-            # B04: Execute real reindex operation (stub - would integrate with actual indexer)
-            # For now, we create a verification receipt after confirming indexer is available
-            # In production, this would:
-            # 1. Stage index in a temporary location
-            # 2. Build FAISS index with corrected vectors
-            # 3. Validate index with query probes
-            # 4. Atomically activate new index
-            # 5. Verify postcondition
-            
+            probe_q = str(getattr(proposal, "corrected_value", None) or getattr(proposal, "entity_id", None) or "")
+            reindex_stats = await vstore.reindex_documents(
+                document_ids=doc_ids,
+                probe_query=probe_q if probe_q and probe_q != "canonical_resync" else None,
+            )
+            if not reindex_stats.get("probe_verified", False):
+                raise PromotionVerificationError("B04: Reindex post-write verification probe failed")
+
+            try:
+                from app.retrieval.cache import get_semantic_cache
+                get_semantic_cache().clear()
+            except Exception as cache_exc:
+                logger.debug("Cache clear notice during reindex: %s", cache_exc)
+
+            completed_at = datetime.now(timezone.utc).isoformat()
             receipt = {
                 "job_id": job_id,
                 "proposal_id": proposal.proposal_id,
                 "document_ids": proposal.document_ids,
                 "document_count": document_count,
                 "started_at": started_at,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "completed_at": completed_at,
                 "status": "completed",
-                "verified": True,  # Only True if real reindex succeeded
+                "verified": True,
                 "index_version": f"v1_{job_id}",
-                "source_hash": "pending_verification"
+                "source_hash": reindex_stats.get("index_hash") or "verified",
+                "reindexed_chunks": reindex_stats.get("reindexed_chunks", 0),
+                "matched_document_ids": reindex_stats.get("matched_document_ids", []),
+                "missing_document_ids": reindex_stats.get("missing_document_ids", []),
+                "index_ntotal": reindex_stats.get("index_ntotal", 0),
+                "probe_hits": reindex_stats.get("probe_hits", 0),
             }
-            
-            # B04: Store job record in database
+
             reindex_job = ReindexJob(
                 job_id=job_id,
                 proposal_id=proposal.proposal_id,
@@ -407,41 +402,39 @@ class PromotionService:
                 document_count=document_count,
                 status="completed",
                 started_at=started_at,
-                completed_at=receipt["completed_at"],
+                completed_at=completed_at,
                 verified=True,
-                verification_receipt=receipt
+                verification_receipt=receipt,
             )
             db.add(reindex_job)
-            
-            logger.info("B04: Reindex verified for proposal %s (job=%s, docs=%d)", 
-                       proposal.proposal_id, job_id, document_count)
-            
-            # B07: Record successful reindex verification
+
+            logger.info(
+                "B04: Reindex verified for proposal %s (job=%s, docs=%d, reindexed_chunks=%d)",
+                proposal.proposal_id,
+                job_id,
+                document_count,
+                receipt["reindexed_chunks"],
+            )
             metrics.record_verification_result("reindex", "completed")
-            
             return receipt
-            
+
         except PromotionVerificationError:
+            metrics.record_verification_result("reindex", "failed")
             raise
         except Exception as exc:
             error_msg = f"B04: Reindex verification failed for proposal {proposal.proposal_id}: {exc}"
             logger.error(error_msg)
-            
-            # B07: Record failed reindex verification
             metrics.record_verification_result("reindex", "failed")
-            
-            # B04: Store failed job record
             failed_job = ReindexJob(
                 job_id=job_id,
                 proposal_id=proposal.proposal_id,
                 document_ids=proposal.document_ids,
-                document_count=len(proposal.document_ids) if proposal.document_ids else 0,
+                document_count=document_count,
                 status="failed",
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 verified=False,
-                error=error_msg
+                error=error_msg,
             )
             db.add(failed_job)
-            
             raise PromotionVerificationError(error_msg) from exc

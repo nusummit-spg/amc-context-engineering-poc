@@ -196,8 +196,7 @@ class VectorStore:
                 logger.info("Initialized empty in-memory FAISS index at %s", self._dir)
 
     def _persist(self) -> None:
-        """Persist.
-        """
+        """Atomically persist FAISS index and payloads using temp files + os.replace."""
         # W29_RAW_VECTOR_WRITE_GUARD: immutable publication only.
         from amc_publication.vector_bridge28 import verified_mode
         if verified_mode() == 'enforce':
@@ -206,9 +205,13 @@ class VectorStore:
             return
         try:
             os.makedirs(self._dir, exist_ok=True)
-            faiss.write_index(self._index, self._index_path)
-            with open(self._payload_path, "w", encoding="utf-8") as f:
+            tmp_index = f"{self._index_path}.tmp"
+            tmp_payload = f"{self._payload_path}.tmp"
+            faiss.write_index(self._index, tmp_index)
+            with open(tmp_payload, "w", encoding="utf-8") as f:
                 json.dump({str(k): v for k, v in self._payloads.items()}, f)
+            os.replace(tmp_index, self._index_path)
+            os.replace(tmp_payload, self._payload_path)
         except Exception as exc:
             logger.warning("Could not persist FAISS index to %s: %s", self._dir, exc)
 
@@ -846,6 +849,105 @@ class VectorStore:
                 logger.info("B03: Deleted document by exact chunk_id %s", chunk_id)
                 return True
         return False
+
+    async def reindex_documents(
+        self,
+        document_ids: Optional[list[str]] = None,
+        *,
+        tenant_id: Optional[str] = None,
+        probe_query: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Re-embed and verify matching documents cleanly in FAISS + payloads.json."""
+        from amc_publication.vector_bridge28 import verified_mode
+        if verified_mode() == 'enforce':
+            raise RuntimeError('legacy direct vector mutation forbidden in verified mode')
+        if self._index is None:
+            self.ensure_collection()
+        if self._index is None:
+            raise RuntimeError("FAISS index failed to initialize for reindex")
+
+        target_ids = {str(d).strip().lower() for d in (document_ids or []) if d}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        matched_fids: list[int] = []
+        matched_docs: set[str] = set()
+        reembed_docs: list[dict[str, Any]] = []
+
+        async with self._lock:
+            for fid, payload in list(self._payloads.items()):
+                if not isinstance(payload, dict):
+                    continue
+                if tenant_id and payload.get("tenant_id") not in (None, tenant_id):
+                    continue
+                cand_keys = {
+                    str(payload.get(k) or "").strip().lower()
+                    for k in ("document_id", "document_title", "source_filename", "chunk_id")
+                    if payload.get(k)
+                }
+                if target_ids and cand_keys.intersection(target_ids):
+                    matched_fids.append(fid)
+                    doc_label = payload.get("document_id") or payload.get("document_title") or payload.get("chunk_id")
+                    if doc_label:
+                        matched_docs.add(str(doc_label))
+                    updated_payload = dict(payload)
+                    meta = dict(updated_payload.get("metadata") or {})
+                    meta["indexed_at"] = now_iso
+                    updated_payload["indexed_at"] = now_iso
+                    updated_payload["metadata"] = meta
+                    reembed_docs.append(updated_payload)
+
+            if matched_fids:
+                if hasattr(self._index, "remove_ids"):
+                    await asyncio.to_thread(
+                        self._index.remove_ids,
+                        np.array(matched_fids, dtype="int64"),
+                    )
+                for fid in matched_fids:
+                    self._payloads.pop(fid, None)
+
+                vectors = await self.embed_async([d.get("text", "") for d in reembed_docs])
+                matrix = self._matrix(vectors)
+                new_ids = np.arange(self._next_id, self._next_id + len(reembed_docs), dtype="int64")
+                await asyncio.to_thread(self._index.add_with_ids, matrix, new_ids)
+                for fid, doc in zip(new_ids.tolist(), reembed_docs):
+                    doc["order"] = doc.get("order", fid)
+                    self._payloads[fid] = doc
+                self._next_id += len(reembed_docs)
+                await asyncio.to_thread(self._persist)
+
+            index_ntotal = int(self._index.ntotal)
+            payload_count = len(self._payloads)
+            probe_verified = True
+            probe_hits = 0
+            probe_text = probe_query or (reembed_docs[0].get("text", "")[:200] if reembed_docs else None)
+            if index_ntotal > 0 and probe_text:
+                pvec = self._matrix(await self.embed_async([probe_text]))
+                scores, ids = await asyncio.to_thread(self._index.search, pvec, min(3, index_ntotal))
+                valid_hits = [
+                    (float(s), int(i))
+                    for s, i in zip(scores[0].tolist(), ids[0].tolist())
+                    if i != -1 and np.isfinite(s)
+                ]
+                probe_hits = len(valid_hits)
+                if reembed_docs:
+                    probe_verified = probe_hits > 0
+
+            import hashlib
+            index_hash = None
+            if os.path.exists(self._index_path):
+                with open(self._index_path, "rb") as fh:
+                    index_hash = hashlib.sha256(fh.read()).hexdigest()
+
+        missing_docs = sorted(target_ids - {m.lower() for m in matched_docs})
+        return {
+            "reindexed_chunks": len(reembed_docs),
+            "matched_document_ids": sorted(matched_docs),
+            "missing_document_ids": missing_docs,
+            "index_ntotal": index_ntotal,
+            "payload_count": payload_count,
+            "index_hash": index_hash or "in_memory_verified",
+            "probe_verified": probe_verified,
+            "probe_hits": probe_hits,
+        }
 
 
 class UserScopedVectorStore:

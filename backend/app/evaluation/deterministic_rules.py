@@ -16,12 +16,57 @@ Executes non-LLM, rule-based verification:
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger("app.evaluation.deterministic_rules")
+
+_MONTH_NAMES = (
+    r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+)
+
+
+def _strip_non_metric_numbers(text: str) -> str:
+    """Remove citation tags, dates, years, FY/quarter codes, and list ordinals before number extraction."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[(?:source|chunk_id|chunk|src|p)?\s*:?\s*[A-Za-z0-9_.\-]+\]", " ", text)
+    cleaned = re.sub(r"\bC_\d+\b|\bchunk_\d+\b|\bsrc\.\d+\b", " ", cleaned)
+    # List bullets / numbered steps at line starts (e.g. "1. Overview", "Step 2:")
+    cleaned = re.sub(r"(?m)^\s*\d{1,2}[\.\)]\s+", " ", cleaned)
+    cleaned = re.sub(r"(?i)\b(?:step|clause|section|rule|regulation|article|table|figure|page|p\.)\s*\d+(?:\.\d+)*\b", " ", cleaned)
+    # Fiscal/quarter codes and numeric dates
+    cleaned = re.sub(r"(?i)\b(?:FY|CY)\s*['\-]?\d{2,4}(?:-\d{2,4})?\b|\bQ[1-4]\b", " ", cleaned)
+    cleaned = re.sub(r"\b\d{1,4}[/-]\d{1,2}[/-]\d{1,4}\b", " ", cleaned)
+    cleaned = re.sub(rf"(?i)\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTH_NAMES})(?:\s+\d{{2,4}})?\b", " ", cleaned)
+    cleaned = re.sub(rf"(?i)\b(?:{_MONTH_NAMES})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?\b", " ", cleaned)
+    # Calendar year spans (e.g. 2024-25) and contextual years (e.g. "in 2025", "circular 2024")
+    cleaned = re.sub(r"\b(?:19|20)\d{2}-\d{2,4}\b", " ", cleaned)
+    cleaned = re.sub(r"(?i)\b(?:in|since|from|before|after|until|till|year|dated|circa|sebi|amfi|circular)\s+(?:19|20)\d{2}\b", " ", cleaned)
+    # Ordinals (1st, 2nd, 3rd, 10th)
+    cleaned = re.sub(r"\b\d+(?:st|nd|rd|th)\b", " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _parse_iso_age_days(ts: Any, now: Optional[datetime] = None) -> Optional[int]:
+    """Compute non-negative age in days from an ISO date/datetime value."""
+    if not ts or not isinstance(ts, str):
+        return None
+    val = ts.strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = now or datetime.now(timezone.utc)
+        return max(0, (ref - dt).days)
+    except Exception:
+        return None
 
 
 class RuleVerdict(str, Enum):
@@ -83,6 +128,29 @@ class DeterministicRuleEngine:
                 source_age_days = source_versions["age_days"]
 
         if source_age_days is None:
+            candidate_ages: List[int] = []
+            top_age = _parse_iso_age_days(evidence_pack.get("source_updated_at"))
+            if top_age is not None:
+                candidate_ages.append(top_age)
+            for ch in evidence_pack.get("chunks") or []:
+                if not isinstance(ch, dict):
+                    continue
+                if ch.get("source_age_days") is not None:
+                    try:
+                        candidate_ages.append(max(0, int(ch["source_age_days"])))
+                    except (TypeError, ValueError):
+                        pass
+                    continue
+                meta = ch.get("metadata") if isinstance(ch.get("metadata"), dict) else {}
+                for ts_key in ("source_updated_at", "updated_at", "indexed_at"):
+                    age = _parse_iso_age_days(ch.get(ts_key) or meta.get(ts_key))
+                    if age is not None:
+                        candidate_ages.append(age)
+                        break
+            if candidate_ages:
+                source_age_days = max(candidate_ages)
+
+        if source_age_days is None:
             return RuleResult(
                 rule_id="C02_SOURCE_CURRENCY",
                 rule_name="Source Currency",
@@ -124,7 +192,8 @@ class DeterministicRuleEngine:
         chunk_store: Any = None
     ) -> RuleResult:
         """Rule C03: Numeric Accuracy
-        Extracts numbers from response and verifies against numbers present in retrieved chunks.
+        Extracts metric numbers from response and verifies against retrieved chunks/facts
+        using dimension-aware unit normalization (%, bps, Cr, Lakh) and same-unit derived sums.
 
         Args:
             response_text (str): The response text.
@@ -134,7 +203,8 @@ class DeterministicRuleEngine:
         Returns:
             RuleResult: Resulting RuleResult instance.
         """
-        response_numbers = self._extract_numbers(response_text)
+        response_items = self._extract_normalized_metrics(response_text)
+        response_numbers = [raw for raw, _, _ in response_items]
         if not response_numbers:
             return RuleResult(
                 rule_id="C03_NUMERIC_ACCURACY",
@@ -145,28 +215,56 @@ class DeterministicRuleEngine:
                 explanation="No numerical values found in response text"
             )
 
-        # Gather source numbers from evidence_pack
-        source_numbers: List[float] = []
+        # Gather dimension-aware source values from evidence_pack
+        source_by_dim: Dict[str, List[float]] = {"percent": [], "lakh": [], "plain": []}
+        all_raw_sources: List[float] = []
+        source_texts: List[str] = []
+
         if "source_numbers" in evidence_pack:
-            source_numbers.extend([float(n) for n in evidence_pack["source_numbers"]])
+            for n in evidence_pack["source_numbers"]:
+                try:
+                    val = float(n)
+                    source_by_dim["plain"].append(val)
+                    all_raw_sources.append(val)
+                except (TypeError, ValueError):
+                    pass
         if "chunks" in evidence_pack:
             for ch in evidence_pack["chunks"]:
-                text_content = ch.get("text", "") if isinstance(ch, dict) else str(ch)
-                source_numbers.extend(self._extract_numbers(text_content))
-        if "context" in evidence_pack:
-            source_numbers.extend(self._extract_numbers(str(evidence_pack["context"])))
+                if isinstance(ch, dict):
+                    text_content = str(
+                        ch.get("text")
+                        or ch.get("content")
+                        or ch.get("verbatim_text")
+                        or ch.get("snippet")
+                        or ""
+                    )
+                else:
+                    text_content = str(ch)
+                if text_content:
+                    source_texts.append(text_content)
+        if "context" in evidence_pack and evidence_pack["context"]:
+            source_texts.append(str(evidence_pack["context"]))
         if "structured_rows" in evidence_pack:
             for row in evidence_pack["structured_rows"]:
                 if isinstance(row, dict):
                     for v in row.values():
-                        source_numbers.extend(self._extract_numbers(str(v)))
+                        source_texts.append(str(v))
         if "facts" in evidence_pack or "graph_facts" in evidence_pack:
             raw_facts = evidence_pack.get("facts") or evidence_pack.get("graph_facts") or []
             for gf in raw_facts:
-                stmt = gf.get("statement", "") if isinstance(gf, dict) else getattr(gf, "statement", "")
-                source_numbers.extend(self._extract_numbers(str(stmt)))
+                if isinstance(gf, dict):
+                    stmt = gf.get("statement") or f"{gf.get('subject', '')} {gf.get('predicate', '')} {gf.get('object', '')}"
+                else:
+                    stmt = getattr(gf, "statement", "")
+                if stmt:
+                    source_texts.append(str(stmt))
 
-        if not source_numbers:
+        for src_text in source_texts:
+            for raw_val, norm_val, dim in self._extract_normalized_metrics(src_text):
+                source_by_dim.setdefault(dim, []).append(norm_val)
+                all_raw_sources.append(raw_val)
+
+        if not all_raw_sources:
             return RuleResult(
                 rule_id="C03_NUMERIC_ACCURACY",
                 rule_name="Numeric Accuracy",
@@ -176,21 +274,49 @@ class DeterministicRuleEngine:
                 explanation="No reference numbers found in source context to verify against"
             )
 
-        mismatches = []
-        for resp_num in response_numbers:
-            closest_source = self._find_closest_number(resp_num, source_numbers)
-            if closest_source is not None:
-                if closest_source == 0.0:
-                    deviation_pct = abs(resp_num)
-                else:
-                    deviation_pct = abs(resp_num - closest_source) / abs(closest_source)
+        # Build same-dimension comparison pools (including same-unit derived sums/differences)
+        pools_by_dim: Dict[str, List[float]] = {}
+        for dim, vals in source_by_dim.items():
+            distinct_vals = list(dict.fromkeys(vals))
+            derived: List[float] = []
+            if 2 <= len(distinct_vals) <= 30:
+                for i in range(len(distinct_vals)):
+                    for j in range(i + 1, len(distinct_vals)):
+                        a, b = distinct_vals[i], distinct_vals[j]
+                        derived.append(a + b)
+                        derived.append(abs(a - b))
+            pools_by_dim[dim] = distinct_vals + derived
 
-                if deviation_pct > self.numeric_deviation_threshold:
-                    mismatches.append({
-                        "response_value": resp_num,
-                        "source_value": closest_source,
-                        "deviation_pct": round(deviation_pct, 4)
-                    })
+        # Plain pool also admits normalized numbers when source omits unit formatting
+        all_distinct_raw = list(dict.fromkeys(all_raw_sources))
+        plain_pool = pools_by_dim.get("plain", []) + all_distinct_raw
+
+        mismatches = []
+        for raw_resp, norm_resp, dim in response_items:
+            dim_pool = pools_by_dim.get(dim) or []
+            if dim == "plain":
+                target_val = raw_resp
+                candidate_pool = plain_pool
+            else:
+                # For explicit unit metrics (%, bps, Cr, Lakh), require match in same dimension,
+                # or plain numbers only when source had no explicit unit in that dimension.
+                target_val = norm_resp
+                candidate_pool = dim_pool if dim_pool else plain_pool
+
+            closest_source = self._find_closest_number(target_val, candidate_pool)
+            if closest_source is None:
+                continue
+            if closest_source == 0.0:
+                deviation_pct = abs(target_val)
+            else:
+                deviation_pct = abs(target_val - closest_source) / abs(closest_source)
+
+            if deviation_pct > self.numeric_deviation_threshold:
+                mismatches.append({
+                    "response_value": raw_resp,
+                    "source_value": closest_source,
+                    "deviation_pct": round(deviation_pct, 4)
+                })
 
         if mismatches:
             return RuleResult(
@@ -240,8 +366,36 @@ class DeterministicRuleEngine:
                 explanation="No citations found in response text"
             )
 
-        chunk_ids = set(evidence_pack.get("chunk_ids", []))
-        broken_citations = [cid for cid in citation_ids if cid not in chunk_ids]
+        chunk_ids = set(evidence_pack.get("chunk_ids") or [])
+        if not chunk_ids and isinstance(evidence_pack.get("chunks"), list):
+            for idx, ch in enumerate(evidence_pack["chunks"], start=1):
+                if isinstance(ch, dict):
+                    cid = ch.get("chunk_id") or ch.get("id")
+                    if cid:
+                        chunk_ids.add(str(cid))
+        if not chunk_ids:
+            return RuleResult(
+                rule_id="F06_CITATION_INTEGRITY",
+                rule_name="Citation Integrity",
+                verdict=RuleVerdict.INCONCLUSIVE,
+                confidence=0.0,
+                evidence={"citations": citation_ids},
+                explanation="No retrieved chunk IDs provided to verify citations against"
+            )
+
+        broken_citations = []
+        for cid in citation_ids:
+            if cid in chunk_ids:
+                continue
+            if cid.isdigit():
+                idx_num = int(cid)
+                if f"src.{cid}" in chunk_ids or (1 <= idx_num <= len(chunk_ids)):
+                    continue
+            elif cid.startswith("src."):
+                num_part = cid.split(".", 1)[1]
+                if num_part.isdigit() and 1 <= int(num_part) <= len(chunk_ids):
+                    continue
+            broken_citations.append(cid)
 
         if broken_citations:
             return RuleResult(
@@ -305,8 +459,44 @@ class DeterministicRuleEngine:
         return len(critical_failures) > 0
 
     # Helpers
+    def _extract_normalized_metrics(self, text: str) -> List[Tuple[float, float, str]]:
+        """Extract metric numeric values with unit-normalized values and dimension tags.
+
+        Returns tuples of `(raw_val, norm_val, dim)` where `dim` is one of:
+        - `"percent"`: `%` (kept) or `bps` (`raw_val / 100.0`)
+        - `"lakh"`: `L`/`Lakh` (kept) or `Cr`/`Crore` (`raw_val * 100.0`)
+        - `"plain"`: dimensionless number
+        """
+        if not text:
+            return []
+        cleaned = _strip_non_metric_numbers(text)
+        pattern = (
+            r"(?:₹|Rs\.?\s*)?(\d+(?:,\d+)*(?:\.\d+)?)"
+            r"\s*(%|bps|crores?|cr\.?(?!\w)|lakhs?|l\b)?"
+        )
+        items: List[Tuple[float, float, str]] = []
+        for num_str, unit in re.findall(pattern, cleaned, flags=re.IGNORECASE):
+            if not num_str:
+                continue
+            try:
+                raw_val = float(num_str.replace(",", ""))
+            except ValueError:
+                continue
+            unit_low = (unit or "").strip().lower().rstrip(".")
+            if unit_low == "bps":
+                items.append((raw_val, raw_val / 100.0, "percent"))
+            elif unit_low == "%":
+                items.append((raw_val, raw_val, "percent"))
+            elif unit_low in ("cr", "crore", "crores"):
+                items.append((raw_val, raw_val * 100.0, "lakh"))
+            elif unit_low in ("l", "lakh", "lakhs"):
+                items.append((raw_val, raw_val, "lakh"))
+            else:
+                items.append((raw_val, raw_val, "plain"))
+        return items
+
     def _extract_numbers(self, text: str) -> List[float]:
-        """Extract numbers.
+        """Extract metric numbers after filtering non-metric citations, dates, and list indices.
 
         Args:
             text (str): Input text content.
@@ -314,14 +504,7 @@ class DeterministicRuleEngine:
         Returns:
             List[float]: List of resulting items or records.
         """
-        if not text:
-            return []
-        # Strip citation tags so citation IDs (e.g., [source: C_101], C_1234) are not extracted as numerical financial values
-        cleaned = re.sub(r'\[(?:source|chunk_id|chunk)?:?\s*[A-Za-z0-9_\-]+\]', '', text)
-        cleaned = re.sub(r'\bC_\d+\b', '', cleaned)
-        pattern = r"(?:₹|Rs\.?\s*)?(\d+(?:\.\d+)?)\s*%?"
-        matches = re.findall(pattern, cleaned)
-        return [float(m) for m in matches if m]
+        return [raw_val for raw_val, _, _ in self._extract_normalized_metrics(text)]
 
     def _find_closest_number(self, target: float, numbers: List[float]) -> Optional[float]:
         """Find closest number.
@@ -338,7 +521,7 @@ class DeterministicRuleEngine:
         return min(numbers, key=lambda x: abs(x - target))
 
     def _extract_citation_ids(self, text: str) -> List[str]:
-        """Extract citation ids.
+        """Extract citation ids including C_*, chunk_*, src.*, and [N] markers.
 
         Args:
             text (str): Input text content.
@@ -346,12 +529,13 @@ class DeterministicRuleEngine:
         Returns:
             List[str]: List of resulting items or records.
         """
-        # [source: C_1234], [chunk_id: C_1234], [C_1234], or C_1234 citation tags
-        pattern = r'\[(?:source|chunk_id|chunk):\s*([A-Za-z0-9_\-]+)\]|\[([A-Za-z0-9_\-]+)\]'
+        pattern = r"\[(?:source|chunk_id|chunk):\s*([A-Za-z0-9_.\-]+)\]|\[(src\.\d+|C_\d+|chunk_\d+|\d{1,3})\]"
         matches = re.findall(pattern, text or "")
         citations = []
         for m1, m2 in matches:
             cid = m1 or m2
-            if cid and (cid.startswith("C_") or cid.startswith("chunk_")):
+            if not cid:
+                continue
+            if cid.startswith(("C_", "chunk_", "src.")) or (cid.isdigit() and 1 <= int(cid) <= 999):
                 citations.append(cid)
         return citations

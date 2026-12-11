@@ -26,6 +26,7 @@ from app.core.logging import log_step_info, log_step_error, log_step_warning
 from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
 from app.schemas.models import LifecycleStatus
 from app.evaluation.evaluation_router import EvaluationRouter
+from app.evaluation.evidence_pack import build_evidence_pack_from_query_evidence
 from app.evaluation.shared_context_cache import get_shared_cache
 
 logger = logging.getLogger("app.evaluation.batch_consumer")
@@ -99,38 +100,7 @@ class BatchEvaluationConsumer:
         if not evidence:
             raise ValueError(f"No QueryEvidence found for response {record.response_id}")
 
-        # Extract textual fields from evidence JSON
-        context_str = ""
-        chunks_list = []
-        assembled = evidence.assembled_context_json
-        if isinstance(assembled, list):
-            chunks_list = assembled
-            context_str = " ".join([c.get("content") or c.get("text") or "" for c in assembled if isinstance(c, dict)])
-        elif isinstance(assembled, dict):
-            chunks_list = assembled.get("chunks", [assembled])
-            context_str = assembled.get("context", "")
-
-        response_str = ""
-        synthesis = evidence.synthesis_output_json
-        if isinstance(synthesis, dict):
-            response_str = synthesis.get("answer") or synthesis.get("response") or str(synthesis)
-        else:
-            response_str = str(synthesis or "")
-
-        evidence_pack: Dict[str, Any] = {
-            "response_text": response_str,
-            "query": evidence.query_text or "",
-            "context": context_str,
-            "chunks": chunks_list,
-            "intent": evidence.query_intent or evidence.query_type,
-            "entity_id": None,
-        }
-
-        # Inspect chunks for entity identification
-        for chunk in chunks_list:
-            if isinstance(chunk, dict) and chunk.get("entity_id"):
-                evidence_pack["entity_id"] = chunk["entity_id"]
-                break
+        evidence_pack = build_evidence_pack_from_query_evidence(evidence)
 
         # Subgraph caching
         entity_id = evidence_pack.get("entity_id")
@@ -161,11 +131,14 @@ class BatchEvaluationConsumer:
             # Clean expired cache entries
             self.cache.clear_expired()
 
-            # Fetch pending records requiring repair that haven't been evaluated
+            # Fetch pending records requiring evaluation (prioritize repair=True, also catch unevaluated passive turns)
             pending = (
                 db.query(UnifiedEvaluationRecord)
                 .filter(
-                    UnifiedEvaluationRecord.repair.in_([True, 1]),
+                    or_(
+                        UnifiedEvaluationRecord.repair.in_([True, 1]),
+                        UnifiedEvaluationRecord.entry_route.in_(["automatic", "dissatisfaction_converted"]),
+                    ),
                     UnifiedEvaluationRecord.lifecycle_status.in_(["open", LifecycleStatus.OPEN, getattr(LifecycleStatus.OPEN, "value", "open")]),
                     or_(
                         UnifiedEvaluationRecord.deterministic_results.is_(None),
@@ -173,7 +146,7 @@ class BatchEvaluationConsumer:
                         cast(UnifiedEvaluationRecord.deterministic_results, String) == "",
                     ),
                 )
-                .order_by(UnifiedEvaluationRecord.created_at)
+                .order_by(UnifiedEvaluationRecord.repair.desc(), UnifiedEvaluationRecord.created_at)
                 .limit(self.batch_size)
                 .all()
             )

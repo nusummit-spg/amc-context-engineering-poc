@@ -154,6 +154,8 @@ class OutboxProcessor:
             await self._execute_graph_mutation(payload, db)
         elif event.event_type == "VECTOR_REINDEX_REQUIRED":
             await self._execute_vector_reindex(payload, db)
+        elif event.event_type == "SOURCE_RESYNC_REQUIRED":
+            await self._execute_source_resync(payload, db)
         elif event.event_type == "PATCH_STATE_TRANSITION":
             await self._execute_state_transition(payload, db)
         else:
@@ -233,7 +235,54 @@ class OutboxProcessor:
         
         service = PromotionService(db=db)
         await service._trigger_reindex(proposal, db)
+        proposal.status = "applied"
+        proposal.applied_at = datetime.now(timezone.utc).isoformat()
         logger.info("B05: Executed vector reindex for %s", proposal_id)
+
+    async def _execute_source_resync(self, payload: Dict[str, Any], db: Session) -> None:
+        """Execute canonical source-resync/reindex and close the linked evaluation record."""
+        from amc_publication.vector_bridge28 import verified_mode
+        from app.schemas.models import LifecycleStatus
+        from app.schemas.repair_proposals import RepairProposal
+        from app.schemas.unified_evaluation_records_table import UnifiedEvaluationRecord
+        from app.services.promotion_service import PromotionService
+
+        if verified_mode() == "enforce":
+            raise RuntimeError("Direct source resync is forbidden in verified serving mode; publish via Journal")
+
+        proposal_id = payload.get("proposal_id")
+        if not proposal_id:
+            raise ValueError("Source resync event missing proposal_id")
+
+        proposal = db.query(RepairProposal).filter(
+            RepairProposal.proposal_id == proposal_id
+        ).first()
+        if not proposal:
+            raise ValueError(f"Proposal {proposal_id} not found")
+
+        receipt = await PromotionService(db=db)._trigger_reindex(proposal, db)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        proposal.status = "applied"
+        proposal.applied_at = now_iso
+
+        if proposal.unified_record_ref:
+            uer = db.query(UnifiedEvaluationRecord).filter(
+                UnifiedEvaluationRecord.response_id == proposal.unified_record_ref
+            ).first()
+            if uer:
+                uer.lifecycle_status = (
+                    LifecycleStatus.RESOLVED.value
+                    if hasattr(LifecycleStatus.RESOLVED, "value")
+                    else "resolved"
+                )
+                uer.updated_at = now_iso
+
+        logger.info(
+            "Executed canonical source resync for proposal %s (reindexed_chunks=%s, verified=%s)",
+            proposal_id,
+            receipt.get("reindexed_chunks", 0),
+            receipt.get("verified"),
+        )
     
     async def _execute_state_transition(self, payload: Dict[str, Any], db: Session) -> None:
         """PUB03: State transitions are handled by the Journal pipeline.

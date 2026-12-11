@@ -153,6 +153,13 @@ class TimeoutProcessor:
             try:
                 await asyncio.sleep(self.check_interval)
                 await self.process_timed_out_responses()
+                try:
+                    from amc_publication.vector_bridge28 import verified_mode
+                    if verified_mode() == "off":
+                        from app.services.outbox_processor import OutboxProcessor
+                        await OutboxProcessor().process_pending_events(limit=25)
+                except Exception as outbox_exc:
+                    logger.debug("Outbox drain notice in timeout loop: %s", outbox_exc)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

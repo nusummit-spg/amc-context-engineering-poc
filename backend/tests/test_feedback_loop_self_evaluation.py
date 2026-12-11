@@ -6,6 +6,7 @@
 # ===========================================================================
 """Regression tests for passive self-evaluation wiring in app.services.feedback."""
 
+import logging
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -58,6 +59,7 @@ def _seed_feedback_and_record(
     repair: bool = True,
     repair_target: RepairTarget | None = RepairTarget.GRAPH,
     dissatisfaction_evidence: dict | None = None,
+    deterministic_results: list | None = None,
 ):
     uid = uuid.uuid4().hex[:8]
     session_id = f"sess_se_{uid}"
@@ -117,6 +119,7 @@ def _seed_feedback_and_record(
         repair=repair,
         repair_target=repair_target if repair else None,
         dissatisfaction_evidence_json=dissatisfaction_evidence,
+        deterministic_results=deterministic_results,
         created_at=now_iso,
         updated_at="2020-01-01T00:00:00+00:00",
     )
@@ -288,3 +291,98 @@ def test_trigger_feedback_loop_active_preserves_repair_on_validated_feedback(iso
     assert result.repair_target == RepairTarget.VECTOR.value
     assert result.lifecycle_status == LifecycleStatus.OPEN.value
     mock_repair.assert_awaited_once()
+
+
+def test_trigger_feedback_loop_passive_captures_tier1a_failure_reason(isolated_db, monkeypatch, caplog):
+    """Passive automatic evaluation logs actual Step 7 Tier 1A failure reason rather than empty_feedback."""
+    session_id, response_id, feedback_id, _ = _seed_feedback_and_record(
+        isolated_db,
+        entry_route=EntryRoute.AUTOMATIC,
+        feedback_text=None,
+        selected_categories=[],
+        repair=True,
+        repair_target=RepairTarget.GRAPH,
+        dissatisfaction_evidence=None,
+        deterministic_results=[
+            {
+                "rule_id": "C03_NUMERIC_ACCURACY",
+                "rule_name": "Numeric Accuracy",
+                "verdict": "FAIL",
+                "explanation": "Numeric mismatch detected: 5 values deviate from source",
+                "evidence": {
+                    "mismatches": [
+                        {"response_value": 12.5, "source_value": 10.0, "deviation_pct": 0.25}
+                    ],
+                    "threshold_pct": 0.05,
+                },
+            }
+        ],
+    )
+
+    monkeypatch.setattr(feedback_service, "_FEEDBACK_LOOP_AVAILABLE", True)
+    monkeypatch.setattr(feedback_service, "start_feedback_loop", lambda **kwargs: True)
+
+    with caplog.at_level(logging.INFO):
+        with patch(
+            "app.services.repair_integration.trigger_repair_on_feedback",
+            new=AsyncMock(return_value={"success": True, "patches_created": []}),
+        ) as mock_repair:
+            result = feedback_service.trigger_feedback_loop(
+                feedback_id=feedback_id,
+                session_id=session_id,
+                response_id=response_id,
+                source="passive",
+                db=isolated_db,
+            )
+
+    assert result is not None
+    assert result.repair is False
+    assert result.repair_target is None
+    assert result.lifecycle_status == LifecycleStatus.RESOLVED.value
+    mock_repair.assert_not_awaited()
+    assert "[SELF_EVALUATION]" in caplog.text
+    assert f"Self-evaluation for response {response_id}:" in caplog.text
+    assert "status=FAILED" in caplog.text
+    assert "Step 7 / Tier 1A Deterministic Rules (C03_NUMERIC_ACCURACY)" in caplog.text
+    assert "Numeric mismatch detected: 5 values deviate from source" in caplog.text
+    assert "empty_feedback" not in caplog.text
+
+
+def test_trigger_feedback_loop_passive_idle_logs_validated_not_empty_feedback(isolated_db, monkeypatch, caplog):
+    """Idle passive automatic turn logs status=VALIDATED without false empty_feedback failure."""
+    session_id, response_id, feedback_id, _ = _seed_feedback_and_record(
+        isolated_db,
+        entry_route=EntryRoute.AUTOMATIC,
+        feedback_text=None,
+        selected_categories=[],
+        repair=False,
+        repair_target=None,
+        dissatisfaction_evidence=None,
+        deterministic_results=None,
+    )
+
+    monkeypatch.setattr(feedback_service, "_FEEDBACK_LOOP_AVAILABLE", True)
+    monkeypatch.setattr(feedback_service, "start_feedback_loop", lambda **kwargs: True)
+
+    with caplog.at_level(logging.INFO):
+        with patch(
+            "app.services.repair_integration.trigger_repair_on_feedback",
+            new=AsyncMock(return_value={"success": True, "patches_created": []}),
+        ) as mock_repair:
+            result = feedback_service.trigger_feedback_loop(
+                feedback_id=feedback_id,
+                session_id=session_id,
+                response_id=response_id,
+                source="passive",
+                db=isolated_db,
+            )
+
+    assert result is not None
+    assert result.repair is False
+    assert result.lifecycle_status == LifecycleStatus.RESOLVED.value
+    mock_repair.assert_not_awaited()
+    assert "[SELF_EVALUATION]" in caplog.text
+    assert f"Self-evaluation for response {response_id}:" in caplog.text
+    assert "status=VALIDATED" in caplog.text
+    assert "empty_feedback" not in caplog.text
+

@@ -90,6 +90,67 @@ def _run_coro_sync(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
+def _ensure_tiered_evaluation_for_new_record(
+    local_db: Session,
+    record: UnifiedEvaluationRecord,
+    response_id: str,
+) -> None:
+    """Ensure Step 7 tiered evaluation runs unconditionally for newly built records."""
+    if getattr(record, "deterministic_results", None) and isinstance(record.deterministic_results, list):
+        # Check if an earlier minimal Step 7 pass missed C02/F06 because evidence_pack lacked metadata
+        c02_inconclusive = any(
+            isinstance(r, dict) and r.get("rule_id") == "C02_SOURCE_CURRENCY" and r.get("verdict") == "INCONCLUSIVE"
+            for r in record.deterministic_results
+        )
+        if not c02_inconclusive:
+            return
+    try:
+        from app.evaluation.evaluation_router import EvaluationRouter
+        from app.evaluation.evidence_pack import build_evidence_pack_from_query_evidence
+        from app.schemas.query_evidence_table import QueryEvidence
+
+        qe = local_db.query(QueryEvidence).filter(QueryEvidence.response_id == response_id).first()
+        if not qe:
+            return
+        evidence_pack = build_evidence_pack_from_query_evidence(qe)
+        if getattr(record, "deterministic_results", None) and (
+            "source_age_days" not in evidence_pack and not evidence_pack.get("chunk_ids")
+        ):
+            return
+        router = EvaluationRouter()
+        eval_out = _run_coro_sync(
+            router.evaluate_async(response_id=response_id, evidence_pack=evidence_pack)
+        )
+        if not isinstance(eval_out, dict):
+            return
+        record.deterministic_results = eval_out.get("rule_results")
+        record.gnn_plausibility_score = eval_out.get("gnn_plausibility_score")
+        record.semantic_results = eval_out.get("nli_result")
+        record.llm_evaluation = eval_out.get("critic_result")
+        entry_route_str = str(
+            record.entry_route.value if hasattr(record.entry_route, "value") else (record.entry_route or "")
+        ).lower()
+        # Map response verdict only on passive automatic turns so human feedback adjudication
+        # is never conflated with an invalid LLM response verdict.
+        if entry_route_str == "automatic" and not getattr(record, "adjudication_verdict", None):
+            verdict_map = {
+                "PASS": "valid",
+                "FAIL": "invalid",
+                "WARN": "partially_valid",
+                "NEEDS_HUMAN_REVIEW": "insufficient_evidence",
+            }
+            raw_v = str(eval_out.get("verdict") or "").upper().strip()
+            if raw_v in verdict_map:
+                record.adjudication_verdict = verdict_map[raw_v]
+                if eval_out.get("confidence") is not None:
+                    record.adjudication_confidence = float(eval_out["confidence"])
+        record.updated_at = datetime.now(timezone.utc).isoformat()
+        local_db.commit()
+        local_db.refresh(record)
+    except Exception as eval_exc:
+        logger.debug("Unconditional Step 7 evaluation notice for %s: %s", response_id, eval_exc)
+
+
 def trigger_feedback_loop(
     feedback_id: str,
     session_id: str,
@@ -135,7 +196,8 @@ def trigger_feedback_loop(
         return None
 
     try:
-        # Verify QueryEvidence exists before starting feedback loop
+        # Verify QueryEvidence exists and record whether UnifiedEvaluationRecord already existed
+        had_existing_uer = False
         check_db = db or SessionLocal()
         try:
             from app.schemas.query_evidence_table import QueryEvidence
@@ -147,6 +209,12 @@ def trigger_feedback_loop(
             if not has_evidence:
                 log_step_info(logger, "FEEDBACK_LOOP_SKIP", "Skipping feedback loop: Query evidence not found for response %s", response_id)
                 return None
+            had_existing_uer = (
+                check_db.query(UnifiedEvaluationRecord.response_id)
+                .filter(UnifiedEvaluationRecord.response_id == response_id)
+                .first()
+                is not None
+            )
         finally:
             if db is None:
                 check_db.close()
@@ -197,10 +265,16 @@ def trigger_feedback_loop(
                     local_db.commit()
             except Exception as fb_sync_err:
                 logger.debug("ResponseFeedback reverse reference sync notice: %s", fb_sync_err)
-            
-            # Run self-evaluation on passive feedback to determine if repair should be triggered
-            # based on validation outcome (e.g., open repair if graph/FAISS failed, resolve idle records)
-            if source == "passive":
+
+            if not had_existing_uer:
+                _ensure_tiered_evaluation_for_new_record(local_db, record, response_id)
+
+            remediation_plan: Optional[Dict[str, Any]] = None
+            remediation_action: Optional[str] = None
+
+            # Run self-evaluation on passive and passive_followup paths
+            if source in ("passive", "passive_followup"):
+                from app.validation.remediation_planner import apply_runtime_cache_eviction
                 from app.validation.self_evaluator import FeedbackSelfEvaluator
 
                 evaluator = FeedbackSelfEvaluator()
@@ -220,6 +294,11 @@ def trigger_feedback_loop(
                 local_db.commit()
                 local_db.refresh(record)
 
+                remediation_plan = (eval_result.validation_result or {}).get("remediation_plan")
+                if isinstance(remediation_plan, dict):
+                    remediation_action = remediation_plan.get("action")
+                    apply_runtime_cache_eviction(response_id, remediation_plan, db=local_db)
+
                 log_step_info(
                     logger,
                     "SELF_EVALUATION_COMPLETE",
@@ -227,7 +306,7 @@ def trigger_feedback_loop(
                     response_id,
                     eval_result.repair,
                     eval_result.repair_target,
-                    eval_result.validation_result.get("feedback_validation_status"),
+                    eval_result.feedback_validation_status,
                     eval_result.decision_reason,
                 )
             
@@ -241,7 +320,7 @@ def trigger_feedback_loop(
                         raw_cats = fb_check.selected_categories or []
                         has_cats = bool(raw_cats) if isinstance(raw_cats, list) else str(raw_cats).strip() not in ("", "[]", "null")
                         fb_txt = (fb_check.feedback_text or "").strip()
-                        if source == "passive" and not has_cats and not fb_txt:
+                        if source == "passive" and not has_cats and not fb_txt and remediation_action != "canonical_source_resync":
                             logger.info(
                                 "Skipping repair trigger for passive timer expiration %s (no human feedback or categories)",
                                 feedback_id,
@@ -273,6 +352,11 @@ def trigger_feedback_loop(
                     except RuntimeError:
                         loop = None
 
+                    repair_kwargs = (
+                        {"remediation_plan": remediation_plan}
+                        if remediation_action == "canonical_source_resync"
+                        else {}
+                    )
                     if loop and loop.is_running():
                         # Schedule on existing loop with a dedicated managed SessionLocal
                         from app.core.async_utils import create_task_with_logging
@@ -280,7 +364,7 @@ def trigger_feedback_loop(
                         async def _run_repair_with_db():
                             bg_db = SessionLocal()
                             try:
-                                return await trigger_repair_on_feedback(record, db=bg_db)
+                                return await trigger_repair_on_feedback(record, db=bg_db, **repair_kwargs)
                             finally:
                                 bg_db.close()
 
@@ -296,7 +380,7 @@ def trigger_feedback_loop(
                             response_id,
                         )
                     else:
-                        repair_result = asyncio.run(trigger_repair_on_feedback(record, db=local_db))
+                        repair_result = asyncio.run(trigger_repair_on_feedback(record, db=local_db, **repair_kwargs))
                         log_step_info(
                             logger,
                             "REPAIR_INTEGRATION_RESULT",

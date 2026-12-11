@@ -128,6 +128,7 @@ class SyntacticValidationResult(_StageResultMixin):
     entity_present: bool = False
     attribute_present: bool = False
     value_present: bool = False
+    details: Optional[str] = None
 
 
 @dataclass
@@ -139,6 +140,7 @@ class SemanticValidationResult(_StageResultMixin):
     is_positive_sentiment: bool = False
     has_ambiguity: bool = False
     has_contradiction: bool = False
+    details: Optional[str] = None
 
 
 @dataclass
@@ -150,6 +152,7 @@ class FactualConsistencyResult(_StageResultMixin):
     attribute_valid: Optional[bool] = None
     temporal_valid: Optional[bool] = None
     dependency_unavailable: bool = False
+    details: Optional[str] = None
 
 
 @dataclass
@@ -159,6 +162,7 @@ class CanonicalCrossRefResult(_StageResultMixin):
     matched_documents: int = 0
     dependency_unavailable: bool = False
     source: str = "faiss"
+    details: Optional[str] = None
 
 
 def _is_positive_feedback(text: str) -> bool:
@@ -249,7 +253,13 @@ class FeedbackValidator:
             and (c.get("attribute") or c.get("asserted_value") or c.get("entity_id") or c.get("entity_name"))
         ]
 
-        feedback_text = evidence_dict.get("feedback_text") or ""
+        feedback_text = (
+            evidence_dict.get("feedback_text")
+            or evidence_dict.get("source_text")
+            or evidence_dict.get("text")
+            or evidence_dict.get("user_feedback")
+            or ""
+        )
         selected_categories = evidence_dict.get("selected_categories") or []
         query_text = evidence_dict.get("query_text") or ""
         response_text = evidence_dict.get("response_text") or ""
@@ -352,6 +362,7 @@ class FeedbackValidator:
             "confidence_in_validation": 1.0,
             "rejection_reason": None,
             "review_reason": None,
+            "failed_stage": None,
             "feedback_validation_status": "VALIDATED",
             "validation_details": {},
         }
@@ -361,6 +372,7 @@ class FeedbackValidator:
         if root_cause == "feedback_invalid" or verdict == "invalid":
             result["is_valid"] = False
             result["rejection_reason"] = f"feedback_marked_invalid (root_cause={root_cause}, verdict={verdict})"
+            result["failed_stage"] = "precheck"
             result["confidence_in_validation"] = 0.0
             result["feedback_validation_status"] = "FAILED"
             metrics.record_validation_outcome(status="FAILED", failed_stage="precheck")
@@ -373,6 +385,7 @@ class FeedbackValidator:
         if not syntactic_result.passed:
             result["is_valid"] = False
             result["rejection_reason"] = syntactic_result.reason
+            result["failed_stage"] = "syntactic"
             result["confidence_in_validation"] = 0.0
             result["feedback_validation_status"] = "FAILED"
             result["validation_details"] = {"syntactic": syntactic_result.to_dict()}
@@ -384,6 +397,7 @@ class FeedbackValidator:
         if semantic_result.rejected:
             result["is_valid"] = False
             result["rejection_reason"] = semantic_result.reason
+            result["failed_stage"] = "semantic"
             result["confidence_in_validation"] = 0.0
             result["feedback_validation_status"] = "FAILED"
             result["validation_details"] = {
@@ -402,6 +416,7 @@ class FeedbackValidator:
             if factual_result.severity == "HIGH":
                 result["is_valid"] = False
                 result["rejection_reason"] = factual_result.reason
+                result["failed_stage"] = "factual"
                 result["confidence_in_validation"] = 0.0
                 result["feedback_validation_status"] = "FAILED"
                 result["validation_details"] = {
@@ -447,13 +462,21 @@ class FeedbackValidator:
         claims = ctx["valid_claims"]
 
         if not claims and not text and not cats:
-            return SyntacticValidationResult(passed=False, reason="empty_feedback")
+            return SyntacticValidationResult(
+                passed=False,
+                reason="empty_feedback",
+                details="No feedback text, failure categories, or structured correction claims found",
+            )
 
         if not claims and text:
             has_alnum = bool(re.search(r"[A-Za-z0-9]", text))
             if not has_alnum or len(text) < 3 or _MEANINGLESS_TEXT_RE.match(text):
                 if not cats:
-                    return SyntacticValidationResult(passed=False, reason="meaningless_feedback_text")
+                    return SyntacticValidationResult(
+                        passed=False,
+                        reason="meaningless_feedback_text",
+                        details=f"Feedback text {text[:80]!r} lacks meaningful alphanumeric correction content",
+                    )
 
         claims = self._try_extract_claims(ctx)
         if not claims:
@@ -462,6 +485,7 @@ class FeedbackValidator:
                 reason="no_extractable_claim",
                 has_structured_claims=False,
                 claim_count=0,
+                details=f"Could not extract a structured claim (entity, attribute, value) from feedback {text[:120]!r}",
             )
 
         any_entity = any(bool(str(c.get("entity_id") or c.get("entity_name") or "").strip()) for c in claims)
@@ -480,6 +504,7 @@ class FeedbackValidator:
                 entity_present=False,
                 attribute_present=any_attr,
                 value_present=any_val,
+                details=f"Structured claim is missing target entity name/ID (attribute_present={any_attr}, value_present={any_val})",
             )
         if not any_attr:
             return SyntacticValidationResult(
@@ -490,6 +515,7 @@ class FeedbackValidator:
                 entity_present=True,
                 attribute_present=False,
                 value_present=any_val,
+                details=f"Structured claim is missing target attribute (entity_present=True, value_present={any_val})",
             )
         if not any_val:
             return SyntacticValidationResult(
@@ -500,6 +526,7 @@ class FeedbackValidator:
                 entity_present=True,
                 attribute_present=True,
                 value_present=False,
+                details="Structured claim is missing asserted correction value (entity_present=True, attribute_present=True)",
             )
 
         return SyntacticValidationResult(
@@ -533,6 +560,7 @@ class FeedbackValidator:
                 rejected=True,
                 reason="positive_feedback_not_a_correction",
                 is_positive_sentiment=True,
+                details=f"Feedback text expresses positive praise ({text[:100]!r}) rather than a correction",
             )
 
         query_alignment_score = 1.0
@@ -552,6 +580,7 @@ class FeedbackValidator:
                         requires_review=True,
                         reason="low_query_context_alignment",
                         query_alignment_score=0.0,
+                        details=f"No token overlap between feedback/claims and original query {query_text[:100]!r}",
                     )
 
         # Contradictory claims targeting the same entity/attribute with differing values
@@ -569,6 +598,7 @@ class FeedbackValidator:
                         reason="contradictory_claims_detected",
                         query_alignment_score=query_alignment_score,
                         has_contradiction=True,
+                        details=f"Conflicting asserted values for {ent_key}.{attr_key}: {prev!r} vs {norm_val!r}",
                     )
                 seen_targets[(ent_key, attr_key)] = norm_val
 
@@ -578,6 +608,7 @@ class FeedbackValidator:
                 reason=f"adjudication_{verdict}",
                 query_alignment_score=query_alignment_score,
                 has_ambiguity=True,
+                details=f"Upstream adjudication verdict is '{verdict}', requiring human review",
             )
 
         for claim in claims:
@@ -587,6 +618,7 @@ class FeedbackValidator:
                     reason="synthetic_claim_requires_review",
                     query_alignment_score=query_alignment_score,
                     has_ambiguity=True,
+                    details="Synthetic fallback claim generated without explicit structured claim requires human review",
                 )
             asserted = claim.get("asserted_value")
             if _is_placeholder_value(asserted) or not claim.get("attribute"):
@@ -595,6 +627,7 @@ class FeedbackValidator:
                     reason="ambiguous_or_incomplete_claim",
                     query_alignment_score=query_alignment_score,
                     has_ambiguity=True,
+                    details=f"Claim has placeholder asserted value ({asserted!r}) or missing attribute",
                 )
 
         if text and _HEDGING_VAGUE_RE.search(text):
@@ -603,6 +636,7 @@ class FeedbackValidator:
                 reason="ambiguous_hedging_feedback",
                 query_alignment_score=query_alignment_score,
                 has_ambiguity=True,
+                details=f"Feedback contains uncertain/hedging language ({text[:100]!r})",
             )
 
         return SemanticValidationResult(
@@ -623,6 +657,7 @@ class FeedbackValidator:
                     is_consistent=False,
                     severity="HIGH",
                     reason="asserted_value_equals_rejected_value",
+                    details=f"Asserted value {asserted!r} equals rejected value {rejected!r} for attribute '{attr}'",
                 )
 
         num_val = _parse_float(asserted)
@@ -631,6 +666,7 @@ class FeedbackValidator:
                 is_consistent=False,
                 severity="HIGH",
                 reason=f"invalid_numeric_format_for_{attr.lower()}",
+                details=f"Expected numeric value for attribute '{attr}', got {asserted!r}",
             )
 
         if num_val is not None:
@@ -640,6 +676,7 @@ class FeedbackValidator:
                         is_consistent=False,
                         severity="HIGH",
                         reason=f"implausible_{attr.lower()}_value ({num_val})",
+                        details=f"Proposed {attr} value {num_val} falls outside plausible range [0, 10]",
                     )
             elif attr in ("NAV", "NET_ASSET_VALUE"):
                 if num_val <= 0 or num_val > 50000:
@@ -647,6 +684,7 @@ class FeedbackValidator:
                         is_consistent=False,
                         severity="HIGH",
                         reason=f"implausible_nav_value ({num_val})",
+                        details=f"Proposed {attr} value {num_val} falls outside plausible range (0, 50000]",
                     )
             elif attr in ("AUM", "AUM_CR"):
                 if num_val <= 0:
@@ -654,6 +692,7 @@ class FeedbackValidator:
                         is_consistent=False,
                         severity="HIGH",
                         reason=f"implausible_aum_value ({num_val})",
+                        details=f"Proposed {attr} value {num_val} must be positive (> 0)",
                     )
             elif attr in ("RETURN", "RETURNS", "CAGR", "1YR_RETURN", "3YR_RETURN", "5YR_RETURN"):
                 if num_val < -100 or num_val > 500:
@@ -661,6 +700,7 @@ class FeedbackValidator:
                         is_consistent=False,
                         severity="HIGH",
                         reason=f"implausible_return_value ({num_val})",
+                        details=f"Proposed {attr} value {num_val} falls outside plausible range [-100, 500]",
                     )
         return None
 
@@ -679,6 +719,7 @@ class FeedbackValidator:
                 is_consistent=False,
                 severity="HIGH",
                 reason="no_claims_to_verify",
+                details="No structured correction claims available for factual verification",
             )
 
         first_review_issue: Optional[FactualConsistencyResult] = None
@@ -692,6 +733,7 @@ class FeedbackValidator:
                     severity="HIGH",
                     reason=f"invalid_attribute ({attr})",
                     attribute_valid=False,
+                    details=f"Attribute '{attr}' failed domain whitelist / identifier safety check",
                 )
 
             bounds_issue = self._validate_value_bounds(claim)
@@ -707,6 +749,7 @@ class FeedbackValidator:
                         reason="missing_or_generic_entity",
                         entity_exists=False,
                         attribute_valid=True,
+                        details=f"Entity {entity_str!r} is missing or too generic to verify attribute '{attr}'",
                     )
                 continue
 
@@ -719,6 +762,7 @@ class FeedbackValidator:
                         reason="neo4j_dependency_unavailable",
                         entity_exists=None,
                         dependency_unavailable=True,
+                        details=f"Neo4j lookup failed for entity {entity_str!r}: {entity_data['dependency_error']}",
                     )
                 continue
 
@@ -730,6 +774,7 @@ class FeedbackValidator:
                         reason="entity_not_found_in_canonical_graph",
                         entity_exists=False,
                         attribute_valid=True,
+                        details=f"Entity {entity_str!r} not found in canonical Neo4j graph",
                     )
                 continue
 
@@ -741,6 +786,7 @@ class FeedbackValidator:
                     reason=f"invalid_attribute_for_entity_type ({attr} on {labels})",
                     entity_exists=True,
                     attribute_valid=False,
+                    details=f"Attribute '{attr}' is not valid for Neo4j entity {entity_str!r} with labels {labels}",
                 )
 
             props = entity_data["properties"]
@@ -755,6 +801,7 @@ class FeedbackValidator:
                         reason=f"value_exaggerated_vs_canonical (proposed={p_num}, canonical={c_num})",
                         entity_exists=True,
                         attribute_valid=True,
+                        details=f"Proposed value {p_num} for {entity_str!r}.{attr} deviates >=10x from canonical {c_num}",
                     )
 
             # Temporal validity (data freshness) check
@@ -763,6 +810,11 @@ class FeedbackValidator:
             age_days = (now - updated_dt).days if updated_dt is not None else None
             if is_explicit_stale or (age_days is not None and age_days > MAX_CANONICAL_AGE_DAYS):
                 if first_review_issue is None:
+                    stale_detail = (
+                        f"Canonical node {entity_str!r} is marked stale"
+                        if is_explicit_stale
+                        else f"Canonical node {entity_str!r} is {age_days} days old (> {MAX_CANONICAL_AGE_DAYS} day limit)"
+                    )
                     first_review_issue = FactualConsistencyResult(
                         is_consistent=False,
                         severity="MEDIUM",
@@ -770,6 +822,7 @@ class FeedbackValidator:
                         entity_exists=True,
                         attribute_valid=True,
                         temporal_valid=False,
+                        details=stale_detail,
                     )
 
         if first_review_issue is not None:
@@ -802,7 +855,12 @@ class FeedbackValidator:
         query_parts = [p for p in (entity, attr, asserted, ctx["feedback_text"]) if p]
         query_str = " ".join(query_parts).strip()
         if not query_str:
-            return CanonicalCrossRefResult(alignment_score=0.0, reason="Low canonical alignment", matched_documents=0)
+            return CanonicalCrossRefResult(
+                alignment_score=0.0,
+                reason="Low canonical alignment",
+                matched_documents=0,
+                details="No entity, attribute, asserted value, or feedback text available for FAISS lookup",
+            )
 
         try:
             from app.vector.client import get_vector_store
@@ -816,6 +874,7 @@ class FeedbackValidator:
                 reason="faiss_dependency_unavailable",
                 matched_documents=0,
                 dependency_unavailable=True,
+                details=f"FAISS vector search failed for {query_str[:100]!r}: {exc}",
             )
 
         if not docs:
@@ -823,6 +882,7 @@ class FeedbackValidator:
                 alignment_score=0.0,
                 reason="Low canonical alignment",
                 matched_documents=0,
+                details=f"No matching documents found in FAISS vector store for {query_str[:100]!r}",
             )
 
         best_score = 0.0
@@ -859,10 +919,16 @@ class FeedbackValidator:
 
         best_score = round(best_score, 4)
         reason = "Low canonical alignment" if best_score < CANONICAL_ALIGNMENT_THRESHOLD else None
+        details = (
+            f"Best FAISS alignment score {best_score:.2f} across {len(docs)} doc(s) is below {CANONICAL_ALIGNMENT_THRESHOLD:.2f} threshold"
+            if reason
+            else None
+        )
         return CanonicalCrossRefResult(
             alignment_score=best_score,
             reason=reason,
             matched_documents=len(docs),
+            details=details,
         )
 
 

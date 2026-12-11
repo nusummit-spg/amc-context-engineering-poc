@@ -521,6 +521,59 @@ class RetrievalOrchestrator:
         without_citations = re.sub(r"\[\d+\]", "", text).strip()
         return not bool(without_citations)
 
+    def _passes_pre_cache_grounding_gate(
+        self,
+        *,
+        query: str,
+        answer_text: str,
+        context: Optional[AssembledContext],
+        facts: list[GraphFact],
+        structured_rows: Optional[list] = None,
+        critic_escalated: bool = False,
+    ) -> tuple[bool, Optional[str]]:
+        """Run fast Tier 1A grounding checks so ungrounded answers are never written to semantic cache."""
+        if critic_escalated:
+            return False, "critic_escalated"
+        if not answer_text or self._is_empty_or_citation_only(answer_text):
+            return False, "empty_answer"
+        if context is not None and not getattr(context, "passed_quality_gate", True):
+            return False, "low_context_quality"
+
+        try:
+            from app.evaluation.deterministic_rules import DeterministicRuleEngine, RuleVerdict
+
+            chunks_payload = []
+            chunk_ids = []
+            for idx, src in enumerate(getattr(context, "sources", None) or [], start=1):
+                cid = str(getattr(src, "chunk_id", None) or f"src.{idx}")
+                chunk_ids.append(cid)
+                txt = getattr(src, "verbatim_text", None) or getattr(src, "snippet", None) or ""
+                ch_dict: dict[str, Any] = {"chunk_id": cid, "text": txt}
+                updated = getattr(src, "updated_at", None) or getattr(src, "indexed_at", None)
+                if updated:
+                    ch_dict["updated_at"] = updated
+                chunks_payload.append(ch_dict)
+
+            evidence_pack = {
+                "query": query,
+                "context": getattr(context, "context_text", "") or "",
+                "chunks": chunks_payload,
+                "chunk_ids": chunk_ids,
+                "facts": [f.model_dump() if hasattr(f, "model_dump") else f for f in (facts or [])],
+                "structured_rows": structured_rows or [],
+            }
+            results = DeterministicRuleEngine().evaluate_all(answer_text, evidence_pack)
+            for res in results:
+                if (
+                    res.verdict == RuleVerdict.FAIL
+                    and res.confidence >= 0.9
+                    and res.rule_id in ("C03_NUMERIC_ACCURACY", "F06_CITATION_INTEGRITY")
+                ):
+                    return False, f"{res.rule_id}: {res.explanation}"
+        except Exception as exc:
+            logger.debug("Pre-cache grounding gate notice: %s", exc)
+        return True, None
+
     @staticmethod
     def _collect_patch_entity_keys(
         resolved_entities: list,
@@ -1565,29 +1618,46 @@ class RetrievalOrchestrator:
 
         total_ms = (time.perf_counter() - t0) * 1000
 
-        # Step 10 — Cache population on miss
+        # Step 10 — Cache population on miss (gated by fast pre-cache grounding verification)
         try:
-            cache.store(
-                effective_query,
-                {
-                    "answer": synthesis.answer,
-                    "confidence": synthesis.confidence,
-                    "compliance_note": synthesis.compliance_note,
-                    "citations": [c.model_dump() if hasattr(c, "model_dump") else c for c in synthesis.citations],
-                    "provenance": synthesis.provenance,
-                    "quality_score": context.quality_score,
-                    "output_tokens": len(synthesis.answer.split()) * 2 if synthesis.answer else 0,
-                    "intent": intent.model_dump() if hasattr(intent, "model_dump") else {},
-                    "traversal_paths": traversal_paths,
-                    "graph_facts": [f.model_dump() if hasattr(f, "model_dump") else f for f in facts],
-                    "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in context.sources],
-                    "structured_rows": synthesis.structured_rows,
-                },
-                corpus_version=cache_version,
-                user_id=user_id,
-                tenant_id=tenant_id,
+            cache_ok, cache_block_reason = self._passes_pre_cache_grounding_gate(
+                query=effective_query,
+                answer_text=synthesis.answer,
+                context=context,
+                facts=facts,
+                structured_rows=getattr(synthesis, "structured_rows", None),
+                critic_escalated=critic_escalated,
             )
-            log_step_debug(logger, "CACHE_STORE", "Stored response in semantic cache for '%s'", effective_query)
+            if cache_ok:
+                cache.store(
+                    effective_query,
+                    {
+                        "answer": synthesis.answer,
+                        "confidence": synthesis.confidence,
+                        "compliance_note": synthesis.compliance_note,
+                        "citations": [c.model_dump() if hasattr(c, "model_dump") else c for c in synthesis.citations],
+                        "provenance": synthesis.provenance,
+                        "quality_score": context.quality_score,
+                        "output_tokens": len(synthesis.answer.split()) * 2 if synthesis.answer else 0,
+                        "intent": intent.model_dump() if hasattr(intent, "model_dump") else {},
+                        "traversal_paths": traversal_paths,
+                        "graph_facts": [f.model_dump() if hasattr(f, "model_dump") else f for f in facts],
+                        "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in context.sources],
+                        "structured_rows": synthesis.structured_rows,
+                    },
+                    corpus_version=cache_version,
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                )
+                log_step_debug(logger, "CACHE_STORE", "Stored response in semantic cache for '%s'", effective_query)
+            else:
+                log_step_warning(
+                    logger,
+                    "PRE_CACHE_GUARD_BLOCKED",
+                    "Skipped semantic cache store for '%s': %s",
+                    effective_query,
+                    cache_block_reason,
+                )
         except Exception as exc:
             log_step_debug(logger, "CACHE_STORE_NOTICE", "Cache store notice: %s", exc)
 
@@ -2452,29 +2522,46 @@ class RetrievalOrchestrator:
             log_step_debug(logger, "STREAM_CV_NOTICE", "Streaming cross-validation notice: %s", cv_exc)
             stream_metrics = []
 
-        # ── Cache the streamed answer ─────────────────────────────────────
+        # ── Cache the streamed answer (gated by fast pre-cache grounding verification) ──
         if synthesized_ok and not self._is_empty_or_citation_only(full_answer_clean) and context:
             try:
-                cache.store(
-                    effective_query,
-                    {
-                        "answer": full_answer_clean,
-                        "confidence": "high",
-                        "compliance_note": None,
-                        "citations": stream_citations,
-                        "metrics": stream_metrics,
-                        "provenance": [],
-                        "quality_score": context.quality_score,
-                        "output_tokens": len(full_answer_clean.split()) * 2,
-                        "intent": intent.model_dump() if hasattr(intent, "model_dump") else {},
-                        "traversal_paths": traversal_paths,
-                        "graph_facts": [f.model_dump() if hasattr(f, "model_dump") else f for f in facts],
-                        "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in context.sources],
-                    },
-                    corpus_version=cache_version,
-                    user_id=user_id,
-                    tenant_id=tenant_id,
+                cache_ok, cache_block_reason = self._passes_pre_cache_grounding_gate(
+                    query=effective_query,
+                    answer_text=full_answer_clean,
+                    context=context,
+                    facts=facts,
+                    structured_rows=cypher_structured_rows,
+                    critic_escalated=False,
                 )
+                if cache_ok:
+                    cache.store(
+                        effective_query,
+                        {
+                            "answer": full_answer_clean,
+                            "confidence": "high",
+                            "compliance_note": None,
+                            "citations": stream_citations,
+                            "metrics": stream_metrics,
+                            "provenance": [],
+                            "quality_score": context.quality_score,
+                            "output_tokens": len(full_answer_clean.split()) * 2,
+                            "intent": intent.model_dump() if hasattr(intent, "model_dump") else {},
+                            "traversal_paths": traversal_paths,
+                            "graph_facts": [f.model_dump() if hasattr(f, "model_dump") else f for f in facts],
+                            "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in context.sources],
+                        },
+                        corpus_version=cache_version,
+                        user_id=user_id,
+                        tenant_id=tenant_id,
+                    )
+                else:
+                    log_step_warning(
+                        logger,
+                        "PRE_CACHE_GUARD_BLOCKED",
+                        "Skipped stream semantic cache store for '%s': %s",
+                        effective_query,
+                        cache_block_reason,
+                    )
             except Exception as exc:
                 log_step_debug(logger, "STREAM_CACHE_NOTICE", "Stream cache store notice: %s", exc)
 

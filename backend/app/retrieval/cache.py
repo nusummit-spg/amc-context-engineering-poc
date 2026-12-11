@@ -350,17 +350,25 @@ class SemanticQueryCache:
                 if i < len(self._vectors):
                     survivor_vectors.append(self._vectors[i])
 
-        removed = len(self._cache_data) - len(survivors)
-        if removed == 0:
-            return 0
+        removed = self._rebuild_with_survivors(survivors, survivor_vectors, "expiry sweep")
+        if removed:
+            logger.info("Pruned %d expired semantic cache entries (%d remain).", removed, len(self._cache_data))
+        return removed
 
-        # Only rebuild if every survivor still has its vector; otherwise the
-        # positional mapping between the index and _cache_data would break.
+    def _rebuild_with_survivors(
+        self,
+        survivors: list[dict[str, Any]],
+        survivor_vectors: list[np.ndarray],
+        reason: str,
+    ) -> int:
+        """Rebuild FAISS index and exact fingerprint map from surviving entries."""
+        removed = len(self._cache_data) - len(survivors)
+        if removed <= 0:
+            return 0
         if len(survivor_vectors) != len(survivors):
-            logger.warning("Cache vector/entry mismatch during expiry sweep; clearing cache instead.")
+            logger.warning("Cache vector/entry mismatch during %s; clearing cache instead.", reason)
             self.clear()
             return removed
-
         self._index.reset()
         self._cache_data = survivors
         self._vectors = survivor_vectors
@@ -371,8 +379,39 @@ class SemanticQueryCache:
         }
         for vec in survivor_vectors:
             self._index.add(vec)
+        return removed
 
-        logger.info("Pruned %d expired semantic cache entries (%d remain).", removed, len(survivors))
+    def invalidate_query(
+        self,
+        query: str,
+        user_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> int:
+        """Evict entries matching a specific normalized query (optionally scoped by user/tenant)."""
+        clean_q = (query or "").strip().lower()
+        if not clean_q or not self._cache_data:
+            return 0
+
+        clean_user = str(user_id).strip() if user_id else None
+        clean_tenant = str(tenant_id).strip() if tenant_id else None
+
+        survivors: list[dict[str, Any]] = []
+        survivor_vectors: list[np.ndarray] = []
+
+        for i, entry in enumerate(self._cache_data):
+            q_match = str(entry.get("query") or "").strip().lower() == clean_q
+            if q_match and clean_user is not None:
+                q_match = entry.get("user_id") == clean_user
+            if q_match and clean_tenant is not None:
+                q_match = entry.get("tenant_id") == clean_tenant
+            if not q_match:
+                survivors.append(entry)
+                if i < len(self._vectors):
+                    survivor_vectors.append(self._vectors[i])
+
+        removed = self._rebuild_with_survivors(survivors, survivor_vectors, "query invalidation")
+        if removed:
+            logger.info("Invalidated %d semantic cache entry/entries for query %r.", removed, clean_q[:80])
         return removed
 
     def invalidate_user(self, user_id: str, tenant_id: Optional[str] = None) -> int:
@@ -403,27 +442,9 @@ class SemanticQueryCache:
                 if i < len(self._vectors):
                     survivor_vectors.append(self._vectors[i])
 
-        removed = len(self._cache_data) - len(survivors)
-        if removed == 0:
-            return 0
-
-        if len(survivor_vectors) != len(survivors):
-            logger.warning("Cache vector/entry mismatch during user invalidation; clearing cache instead.")
-            self.clear()
-            return removed
-
-        self._index.reset()
-        self._cache_data = survivors
-        self._vectors = survivor_vectors
-        self._exact_hash_index = {
-            self._fingerprint(entry["query"], user_id=entry.get("user_id"), tenant_id=entry.get("tenant_id")): idx
-            for idx, entry in enumerate(survivors)
-            if entry.get("query") and isinstance(entry["query"], str)
-        }
-        for vec in survivor_vectors:
-            self._index.add(vec)
-
-        logger.info("Invalidated %d semantic cache entries for user %s (%d remain).", removed, clean_user, len(survivors))
+        removed = self._rebuild_with_survivors(survivors, survivor_vectors, "user invalidation")
+        if removed:
+            logger.info("Invalidated %d semantic cache entries for user %s (%d remain).", removed, clean_user, len(self._cache_data))
         return removed
 
     def clear(self) -> None:
