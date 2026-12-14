@@ -212,73 +212,54 @@ class PipelineOrchestrator:
         return report
     
     def _extract_taxonomy_from_new_docs(self) -> Dict[str, Any]:
-        """Extract taxonomy from documents ingested since last run.
+        """Inspect canonical source documents and queue/ledger state for taxonomy extraction."""
+        from app.services.document_registry import (
+            iter_canonical_source_files,
+            list_registered_documents,
+            to_canonical_relative_path,
+        )
 
-        Returns:
-            Dict[str, Any]: Dictionary containing result data or status.
-        """
         report = {
             "documents_processed": 0,
+            "unindexed_documents_found": 0,
             "new_terms_added": 0,
             "backup_created": False,
         }
-        
-        ledger = get_ledger()
-        
-        # Get active documents
-        active_files = ledger.get_active_filenames()
-        
-        if not active_files:
-            logger.info("[pipeline] No documents to extract taxonomy from")
-            return report
-        
-        # Process a sample (real implementation would track processed docs)
-        # For now, just demonstrate the extraction process
-        logger.info(f"[pipeline] Processing {len(active_files[:5])} documents for taxonomy extraction")
-        report["documents_processed"] = len(active_files[:5])
-        
-        # In production, would:
-        # 1. Read document text/data
-        # 2. Call tabular_nav_extract() or ner_circular_extract()
-        # 3. Merge results
-        # 4. Call merge_taxonomy_delta()
-        
-        return report
-    
-    def _detect_regulatory_relationships(self) -> Dict[str, Any]:
-        """Detect regulatory relationships (supersessions, amendments).
 
-        Returns:
-            Dict[str, Any]: Dictionary containing result data or status.
-        """
+        registered = {d["canonical_path"]: d for d in list_registered_documents()}
+        disk_files = iter_canonical_source_files()
+        unindexed = [
+            p for p in disk_files
+            if to_canonical_relative_path(p) not in registered
+            or not registered[to_canonical_relative_path(p)].get("vector_synced")
+        ]
+        report["unindexed_documents_found"] = len(unindexed)
+        report["documents_processed"] = len(registered)
+        return report
+
+    def _detect_regulatory_relationships(self) -> Dict[str, Any]:
+        """Detect regulatory relationships (supersessions, amendments)."""
         report = {
             "proposed_edges": 0,
             "confirmed_edges": 0,
             "rejected_edges": 0,
         }
-        
         pending = self.supersession_manager.get_pending_edges()
         report["proposed_edges"] = len(pending)
-        
         return report
-    
-    def _update_graph_nodes(self) -> Dict[str, Any]:
-        """Update Neo4j graph with new taxonomy nodes.
 
-        Returns:
-            Dict[str, Any]: Dictionary containing result data or status.
-        """
-        report = {
+    def _update_graph_nodes(self) -> Dict[str, Any]:
+        """Inspect graph sync backlog across registered corpus documents."""
+        from app.services.document_registry import list_registered_documents
+
+        docs = list_registered_documents()
+        unsynced = [d for d in docs if not d.get("graph_synced")]
+        return {
             "nodes_created": 0,
             "relationships_created": 0,
+            "synced_documents": len(docs) - len(unsynced),
+            "pending_graph_sync": len(unsynced),
         }
-        
-        # In production, would:
-        # 1. Generate graph node definitions
-        # 2. Execute MERGE queries against Neo4j
-        # 3. Count nodes/relationships created
-        
-        return report
     
     def _log_execution(self, report: PipelineReport) -> None:
         """Log pipeline execution to JSONL.

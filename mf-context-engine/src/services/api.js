@@ -607,6 +607,24 @@ export async function fetchIndexingTasks(limit = 10) {
   }
 }
 
+export async function fetchCorpusDocuments(includeDeleted = false) {
+  return await request(
+    `/admin/ingestion/documents?include_deleted=${includeDeleted ? "true" : "false"}`,
+    { method: "GET" }
+  );
+}
+
+export async function fetchIngestionSyncStatus() {
+  return await request("/admin/ingestion/sync-status", { method: "GET" });
+}
+
+export async function deleteCorpusDocument(documentId, deleteSourceFile = true) {
+  return await request(
+    `/admin/ingestion/documents/${encodeURIComponent(documentId)}?delete_source_file=${deleteSourceFile ? "true" : "false"}`,
+    { method: "DELETE" }
+  );
+}
+
 export async function fetchProposedEdges() {
   return await request("/admin/ingestion/proposed-edges", { method: "GET" });
 }

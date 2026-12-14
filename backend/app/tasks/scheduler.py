@@ -338,7 +338,8 @@ class TaskScheduler:
         self._add_job(self._aggregate_metrics, "metrics_aggregation", "Hourly Performance Metrics Aggregation", CronSpec(minute=0))
         self._add_job(self._reconcile_feedback_drift, "feedback_drift_reconciliation", "Feedback Category Drift Reconciliation", CronSpec(hour=2, minute=30))
         self._add_job(self._cleanup_expired_revoked_tokens, "cleanup_revoked_tokens", "Expired Revoked Token Cleanup", CronSpec(hour=3, minute=0))
-        logger.info("Registered 7 background tasks in scheduler")
+        self._add_job(self._process_outbox_events, "outbox_process", "Transactional Outbox Relay", CronSpec(minute=0))
+        logger.info("Registered 8 background tasks in scheduler")
 
 
     # ── Execution plumbing ────────────────────────────────────────────────
@@ -392,6 +393,7 @@ class TaskScheduler:
             "cache_maintenance": self._maintain_caches,
             "metrics_aggregation": self._aggregate_metrics,
             "cleanup_revoked_tokens": self._cleanup_expired_revoked_tokens,
+            "outbox_process": self._process_outbox_events,
         }
         handler = handlers.get(job_id)
         if handler is None:
@@ -486,12 +488,20 @@ class TaskScheduler:
                 repair_engine = get_repair_engine()
                 governance_report = await repair_engine.run_governance_batch()
 
+                proposal_report = {}
+                try:
+                    from app.services.governance_scheduler import GovernanceBatchScheduler
+                    proposal_report = await GovernanceBatchScheduler().run_weekly_batch()
+                except Exception as prop_exc:
+                    logger.warning("Proposal governance batch notice: %s", prop_exc)
+
                 report = {
                     "total_evaluated": governance_report.total_evaluated,
                     "approved": governance_report.approved,
                     "rejected": governance_report.rejected,
                     "needs_review": governance_report.needs_review,
                     "deployed": governance_report.deployed if governance_report.deployed > 0 else governance_report.promoted_to_graph,
+                    "proposal_batch": proposal_report,
                 }
 
             logger.info(
@@ -610,6 +620,18 @@ class TaskScheduler:
         except Exception as exc:
             logger.warning("Revoked token cleanup failed: %s", exc)
             return {"status": "failed", "error": str(exc)}
+
+    async def _process_outbox_events(self) -> Dict[str, Any]:
+        """Process pending outbox events in SQLite to prevent stranded repairs."""
+        logger.info("[Job] Processing transactional outbox events...")
+        try:
+            from app.services.outbox_processor import OutboxProcessor
+            res = await OutboxProcessor().process_pending_events(limit=25)
+            logger.info("Outbox relay processed=%s failed=%s", res.get("processed", 0), res.get("failed", 0))
+            return res
+        except Exception as exc:
+            logger.warning("Outbox relay notice: %s", exc)
+            return {"status": "error", "error": str(exc)}
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 

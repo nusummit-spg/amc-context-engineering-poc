@@ -190,6 +190,22 @@ class PromotionService:
             raise PromotionFailedError(error_msg)
 
         with driver.session(database=config.NEO4J_DATABASE) as session:
+            preimage_value = None
+            has_preimage = False
+            if proposal.entity_id and proposal.attribute:
+                try:
+                    pre_rec = session.run(
+                        "MATCH (n) WHERE n.id = $entity_id OR n.isin = $entity_id OR n.name = $entity_id "
+                        "RETURN n[$attribute] AS prev_val LIMIT 1",
+                        entity_id=proposal.entity_id,
+                        attribute=proposal.attribute,
+                    ).single()
+                    if pre_rec is not None:
+                        preimage_value = pre_rec["prev_val"]
+                        has_preimage = True
+                except Exception as pre_exc:
+                    logger.debug("Could not read preimage for %s.%s: %s", proposal.entity_id, proposal.attribute, pre_exc)
+
             tx = session.begin_transaction()
             try:
                 logger.info("Executing Cypher mutation for proposal %s", proposal.proposal_id)
@@ -258,12 +274,14 @@ class PromotionService:
                     # B07: Record successful verification
                     metrics.record_verification_result("graph", "success")
                     
-                    # B03: Create immutable verification receipt
+                    # B03: Create immutable verification receipt (with preimage for deterministic rollback)
                     verification_receipt = {
                         "entity_id": proposal.entity_id,
                         "attribute": proposal.attribute,
                         "expected_value": expected_value,
                         "verified_value": actual_value,
+                        "previous_value": preimage_value,
+                        "has_preimage": has_preimage,
                         "verified_at": datetime.now(timezone.utc).isoformat(),
                         "mutation_id": f"mut_{uuid.uuid4().hex[:12]}",
                         "proposal_id": proposal.proposal_id

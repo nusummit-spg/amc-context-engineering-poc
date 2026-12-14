@@ -685,8 +685,8 @@ class RepairEngineIntegration:
                         proposal_conf_override = min(patch_confs)
                 except Exception as conf_exc:
                     log_step_debug(logger, "PROPOSAL_CONFIDENCE", "Could not derive proposal confidence from patches: %s", conf_exc)
-                if proposal_conf_override is None and isinstance(feedback_validation_result, dict):
-                    if feedback_validation_result.get("status") != "VALIDATED":
+                if proposal_conf_override is None and base_validation_status is not None:
+                    if base_validation_status != "VALIDATED":
                         proposal_conf_override = float(
                             getattr(get_settings(), "confidence_unreliable_cap", 0.85)
                         )

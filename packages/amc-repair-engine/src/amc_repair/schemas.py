@@ -101,16 +101,38 @@ class CorrectionPatch(BaseModel):
         
         return self
     
-    def can_serve(self) -> bool:
+    def is_expired(self, reference_time: Optional[datetime] = None) -> bool:
+        """Check whether this patch has passed its configured expires_at timestamp."""
+        if not self.expires_at:
+            return False
+        try:
+            exp_str = self.expires_at.strip()
+            if exp_str.endswith("Z"):
+                exp_str = exp_str[:-1] + "+00:00"
+            exp_dt = datetime.fromisoformat(exp_str)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            now = reference_time or datetime.now(timezone.utc)
+            return now >= exp_dt
+        except (ValueError, TypeError):
+            return False
+
+    def can_serve(self, corpus_version: Optional[str] = None) -> bool:
         """B01: Check if patch can serve in answers.
-        
-        Only ACTIVE patches with verified publication can serve.
+
+        Only non-expired ACTIVE patches with verified publication can serve,
+        and when corpus_version is pinned on both patch and caller, they must match.
         """
-        return (
-            self.status == PatchStatus.ACTIVE and
-            self.publication_receipt is not None and
-            self.verified_at is not None
-        )
+        if (
+            self.status != PatchStatus.ACTIVE
+            or self.publication_receipt is None
+            or self.verified_at is None
+            or self.is_expired()
+        ):
+            return False
+        if corpus_version and self.active_corpus_version and self.active_corpus_version != corpus_version:
+            return False
+        return True
 
     def to_dict(self) -> Dict[str, Any]:
         """To dict.

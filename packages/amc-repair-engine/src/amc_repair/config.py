@@ -10,14 +10,13 @@ class RepairConfig(BaseModel):
     # Patch Layer Configuration
     patch_ttl_days: int = Field(default=7, ge=1, le=365)
     patch_confidence_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
-    use_redis: bool = Field(default=False)
-    redis_host: str = Field(default="localhost")
-    redis_port: int = Field(default=6379, ge=1, le=65535)
-    redis_key_prefix: str = Field(default="amc_repair:")
+    cache_key_prefix: str = Field(default="amc_repair:")
 
     # Evaluation Configuration
     enable_tier1_rules: bool = Field(default=True)
+    enable_tier2_llm: bool = Field(default=True)
     tier1_stop_confidence: float = Field(default=0.90, ge=0.0, le=1.0)
+    log_dir: Optional[str] = Field(default=None)
 
     # Governance Batch Configuration
     auto_approve_enabled: bool = Field(default=False)

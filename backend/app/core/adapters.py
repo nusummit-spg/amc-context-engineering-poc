@@ -6,10 +6,20 @@ into the AMC Backend platform infrastructure.
 """
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from feedback_loop import FeedbackConfig, FeedbackLoop, SQLiteAdapter as FeedbackSQLiteAdapter
-from amc_repair import RepairConfig, RepairEngine, MemoryCacheAdapter, GraphAdapter, MemoryGraphAdapter
+from amc_repair import (
+    RepairConfig,
+    RepairEngine,
+    MemoryCacheAdapter,
+    SQLiteCacheAdapter,
+    GraphAdapter,
+    MemoryGraphAdapter,
+    CacheAdapter,
+    setup_repair_logging,
+)
+from amc_repair.adapters.graph import validate_graph_attribute
 
 from app.core.database import BASE_DIR
 from app.engine import config as engine_config
@@ -53,76 +63,76 @@ class PlatformNeo4jGraphAdapter(GraphAdapter):
         return self._driver
 
     async def apply_entity_patch(self, entity_id: str, attribute: str, value: Any) -> bool:
-        """Apply entity patch.
-
-        Args:
-            entity_id (str): Unique identifier of the entity.
-            attribute (str): The attribute.
-            value (Any): The value.
-
-        Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
-        """
-        driver = self._get_driver()
-        if not driver:
-            return False
+        """Apply entity patch to Neo4j with validated attribute name off the event loop."""
+        import asyncio
         try:
+            safe_attr = validate_graph_attribute(attribute)
+        except ValueError as exc:
+            logger.error("Rejected unsafe graph attribute %r in apply_entity_patch: %s", attribute, exc)
+            return False
+
+        def _run() -> bool:
+            driver = self._get_driver()
+            if not driver:
+                return False
             cypher = f"""
             MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
-            SET e.{attribute} = $value,
-                e.{attribute}_updated_at = datetime()
+            SET e.{safe_attr} = $value,
+                e.{safe_attr}_updated_at = datetime()
             RETURN count(e) AS updated
             """
             with driver.session(database=self.database) as session:
                 res = session.run(cypher, entity_id=entity_id, value=value)
                 record = res.single()
                 return bool(record and record["updated"] > 0)
+
+        try:
+            return await asyncio.to_thread(_run)
         except Exception as exc:
             logger.error("Failed to apply entity patch to Neo4j: %s", exc)
             return False
 
     async def get_entity_property(self, entity_id: str, attribute: str) -> Optional[Any]:
-        """Retrieve entity property.
-
-        Args:
-            entity_id (str): Unique identifier of the entity.
-            attribute (str): The attribute.
-
-        Returns:
-            Optional[Any]: Matching object or record if found, None otherwise.
-        """
-        driver = self._get_driver()
-        if not driver:
-            return None
+        """Retrieve entity property from Neo4j safely off the event loop."""
+        import asyncio
         try:
+            safe_attr = validate_graph_attribute(attribute)
+        except ValueError as exc:
+            logger.error("Rejected unsafe graph attribute %r in get_entity_property: %s", attribute, exc)
+            return None
+
+        def _run() -> Optional[Any]:
+            driver = self._get_driver()
+            if not driver:
+                return None
             cypher = f"""
             MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
-            RETURN e.{attribute} AS val
+            RETURN e.{safe_attr} AS val
             """
             with driver.session(database=self.database) as session:
                 res = session.run(cypher, entity_id=entity_id)
                 record = res.single()
                 return record["val"] if record else None
+
+        try:
+            return await asyncio.to_thread(_run)
         except Exception as exc:
             logger.error("Failed to query entity property from Neo4j: %s", exc)
             return None
 
     async def create_shadow_patch(self, entity_id: str, patch_id: str, attribute: str, value: Any) -> bool:
-        """Create shadow patch.
-
-        Args:
-            entity_id (str): Unique identifier of the entity.
-            patch_id (str): Unique identifier of the patch.
-            attribute (str): The attribute.
-            value (Any): The value.
-
-        Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
-        """
-        driver = self._get_driver()
-        if not driver:
-            return False
+        """Create shadow patch in Neo4j safely off the event loop."""
+        import asyncio
         try:
+            safe_attr = validate_graph_attribute(attribute)
+        except ValueError as exc:
+            logger.error("Rejected unsafe graph attribute %r in create_shadow_patch: %s", attribute, exc)
+            return False
+
+        def _run() -> bool:
+            driver = self._get_driver()
+            if not driver:
+                return False
             cypher = """
             MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
             MERGE (p:ShadowPatch {patch_id: $patch_id})
@@ -135,26 +145,24 @@ class PlatformNeo4jGraphAdapter(GraphAdapter):
             RETURN count(p) AS created
             """
             with driver.session(database=self.database) as session:
-                res = session.run(cypher, entity_id=entity_id, patch_id=patch_id, attribute=attribute, value=str(value))
+                res = session.run(cypher, entity_id=entity_id, patch_id=patch_id, attribute=safe_attr, value=str(value))
                 record = res.single()
                 return bool(record and record["created"] > 0)
+
+        try:
+            return await asyncio.to_thread(_run)
         except Exception as exc:
             logger.error("Failed to create shadow patch in Neo4j: %s", exc)
             return False
 
     async def delete_shadow_patch(self, patch_id: str) -> bool:
-        """Delete shadow patch.
+        """Delete shadow patch from Neo4j safely off the event loop."""
+        import asyncio
 
-        Args:
-            patch_id (str): Unique identifier of the patch.
-
-        Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
-        """
-        driver = self._get_driver()
-        if not driver:
-            return False
-        try:
+        def _run() -> bool:
+            driver = self._get_driver()
+            if not driver:
+                return False
             cypher = """
             MATCH (p:ShadowPatch {patch_id: $patch_id})
             DETACH DELETE p
@@ -164,15 +172,20 @@ class PlatformNeo4jGraphAdapter(GraphAdapter):
                 res = session.run(cypher, patch_id=patch_id)
                 record = res.single()
                 return bool(record and record["deleted"] > 0)
+
+        try:
+            return await asyncio.to_thread(_run)
         except Exception as exc:
             logger.error("Failed to delete shadow patch in Neo4j: %s", exc)
             return False
 
     async def close(self):
-        """Close operation.
-        """
+        """Close Neo4j driver cleanly."""
         if self._driver:
-            self._driver.close()
+            import asyncio
+            drv = self._driver
+            self._driver = None
+            await asyncio.to_thread(drv.close)
             self._driver = None
 
 
@@ -205,21 +218,163 @@ def create_feedback_config() -> FeedbackConfig:
     )
 
 
-def create_repair_config() -> RepairConfig:
-    """Create repair config.
+class SQLAlchemyPatchCacheAdapter(CacheAdapter):
+    """Durable SQLite-backed CacheAdapter sharing backend/data.db's correction_patches table.
 
-    Returns:
-        RepairConfig: Resulting RepairConfig instance.
+    Ensures RepairEngine and backend CorrectionPatchLayer operate against one durable
+    SQLite store without Redis, with an auxiliary SQLite KV fallback for non-patch keys.
     """
+
+    def __init__(self, key_prefix: str = "amc_repair:", kv_db_path: Optional[str] = None):
+        import os
+        self._prefix = key_prefix
+        default_kv = os.path.join(str(BASE_DIR), "logs", "repair_aux_cache.sqlite")
+        self._kv_cache = SQLiteCacheAdapter(db_path=kv_db_path or default_kv)
+
+    def _extract_patch_id(self, key: str, value: Optional[Any] = None) -> Optional[str]:
+        if isinstance(value, dict) and value.get("patch_id"):
+            return str(value["patch_id"])
+        if key.startswith(self._prefix):
+            return key[len(self._prefix):]
+        return None
+
+    @staticmethod
+    def _ensure_table(db) -> None:
+        from app.schemas.correction_patches_table import CorrectionPatchRecord
+        bind = db.get_bind()
+        if bind is not None:
+            CorrectionPatchRecord.__table__.create(bind=bind, checkfirst=True)
+
+    def _get_sync(self, key: str) -> Optional[Any]:
+        import json
+        patch_id = self._extract_patch_id(key)
+        if patch_id:
+            from app.core.database import SessionLocal
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            db = SessionLocal()
+            try:
+                self._ensure_table(db)
+                row = db.get(CorrectionPatchRecord, patch_id)
+                if row and row.payload_json:
+                    return json.loads(row.payload_json)
+                return None
+            except Exception as exc:
+                logger.warning("SQLAlchemyPatchCacheAdapter get(%s) error: %s", key, exc)
+                return None
+            finally:
+                db.close()
+        return self._kv_cache._get_sync(key)
+
+    def _set_sync(self, key: str, value: Any, ttl_seconds: Optional[int] = None) -> None:
+        import json
+        from datetime import datetime, timezone
+        patch_id = self._extract_patch_id(key, value)
+        if patch_id and isinstance(value, dict):
+            from app.core.database import SessionLocal
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            db = SessionLocal()
+            try:
+                self._ensure_table(db)
+                row = db.get(CorrectionPatchRecord, patch_id)
+                if row is None:
+                    row = CorrectionPatchRecord(patch_id=patch_id)
+                    db.add(row)
+                row.entity_id = str(value.get("entity_id") or "")[:256]
+                row.attribute = str(value.get("attribute") or "")[:64]
+                row.status = str(value.get("status") or "PENDING")[:16]
+                row.payload_json = json.dumps(value, default=str)
+                row.updated_at = datetime.now(timezone.utc).isoformat()
+                db.commit()
+                return
+            except Exception as exc:
+                db.rollback()
+                logger.warning("SQLAlchemyPatchCacheAdapter set(%s) error: %s", key, exc)
+            finally:
+                db.close()
+        self._kv_cache._set_sync(key, value, ttl_seconds=ttl_seconds)
+
+    def _delete_sync(self, key: str) -> None:
+        patch_id = self._extract_patch_id(key)
+        if patch_id:
+            from app.core.database import SessionLocal
+            from app.schemas.correction_patches_table import CorrectionPatchRecord
+            db = SessionLocal()
+            try:
+                self._ensure_table(db)
+                row = db.get(CorrectionPatchRecord, patch_id)
+                if row is not None:
+                    db.delete(row)
+                    db.commit()
+            except Exception as exc:
+                db.rollback()
+                logger.warning("SQLAlchemyPatchCacheAdapter delete(%s) error: %s", key, exc)
+            finally:
+                db.close()
+        self._kv_cache._delete_sync(key)
+
+    def _keys_sync(self, pattern: str) -> List[str]:
+        import fnmatch
+        from app.core.database import SessionLocal
+        from app.schemas.correction_patches_table import CorrectionPatchRecord
+        keys: List[str] = []
+        db = SessionLocal()
+        try:
+            self._ensure_table(db)
+            rows = db.query(CorrectionPatchRecord.patch_id).all()
+            for (pid,) in rows:
+                full = f"{self._prefix}{pid}"
+                if fnmatch.fnmatchcase(full, pattern):
+                    keys.append(full)
+        except Exception as exc:
+            logger.warning("SQLAlchemyPatchCacheAdapter keys(%s) error: %s", pattern, exc)
+        finally:
+            db.close()
+        for kv_key in self._kv_cache._keys_sync(pattern):
+            if kv_key not in keys:
+                keys.append(kv_key)
+        return keys
+
+    async def get(self, key: str) -> Optional[Any]:
+        import asyncio
+        return await asyncio.to_thread(self._get_sync, key)
+
+    async def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None) -> None:
+        import asyncio
+        await asyncio.to_thread(self._set_sync, key, value, ttl_seconds)
+
+    async def delete(self, key: str) -> None:
+        import asyncio
+        await asyncio.to_thread(self._delete_sync, key)
+
+    async def exists(self, key: str) -> bool:
+        return (await self.get(key)) is not None
+
+    async def get_keys_by_pattern(self, pattern: str) -> List[str]:
+        import asyncio
+        return await asyncio.to_thread(self._keys_sync, pattern)
+
+    async def close(self):
+        await self._kv_cache.close()
+
+
+def create_repair_config() -> RepairConfig:
+    """Create repair config aligned with monorepo backend paths and thresholds."""
     from app.config import get_settings
     settings = get_settings()
+    auto_approve = bool(getattr(settings, "repair_auto_approve_enabled", False))
+    conf_thresh = float(getattr(settings, "repair_confidence_threshold", 0.98))
+    if auto_approve and conf_thresh < 0.98:
+        conf_thresh = 0.98
+    backend_logs_dir = str((BASE_DIR / "logs").resolve())
     return RepairConfig(
         patch_ttl_days=7,
         patch_confidence_threshold=0.70,
-        use_redis=False,
         enable_tier1_rules=True,
-        auto_approve_enabled=bool(getattr(settings, "repair_auto_approve_enabled", False)),
-        auto_approve_confidence=float(getattr(settings, "repair_confidence_threshold", 0.95)),
+        enable_tier2_llm=True,
+        auto_approve_enabled=auto_approve,
+        auto_approve_confidence=conf_thresh,
+        cache_key_prefix="amc_repair:",
+        log_dir=backend_logs_dir,
         graph_adapter="neo4j",
         graph_uri=engine_config.NEO4J_URI,
         graph_user=engine_config.NEO4J_USER,
@@ -244,15 +399,12 @@ def get_feedback_loop() -> FeedbackLoop:
 
 
 def get_repair_engine() -> RepairEngine:
-    """Retrieve repair engine.
-
-    Returns:
-        RepairEngine: Resulting RepairEngine instance.
-    """
+    """Retrieve singleton RepairEngine backed by durable SQLite/SQLAlchemy patch storage."""
     global _repair_engine_instance
     if _repair_engine_instance is None:
         cfg = create_repair_config()
-        cache = MemoryCacheAdapter()
+        setup_repair_logging(log_dir=cfg.log_dir)
+        cache = SQLAlchemyPatchCacheAdapter(key_prefix=cfg.cache_key_prefix)
         graph = PlatformNeo4jGraphAdapter(
             uri=cfg.graph_uri or "bolt://localhost:7687",
             user=cfg.graph_user or "neo4j",

@@ -38,7 +38,6 @@ Complete setup instructions for the AMC Context Engineering Backend on Windows a
 - Anthropic API key (optional, for fallback)
 
 **Optional:**
-- Redis 5.0+ (for distributed caching in production)
 - Docker (for containerized deployment)
 
 ### System Requirements

@@ -7,7 +7,7 @@
 #              preserving its database schema, tables, columns, and relations.
 #              - Clears all feedback records, feedback issues & category counts
 #              - Clears all repair tasks, repair proposals, reindex/outbox jobs & review_queue.db
-#              - Clears all repair/correction patches (data.db, memory, Redis, Repair Engine, Neo4j ShadowPatch)
+#              - Clears all repair/correction patches (data.db, memory, Repair Engine, Neo4j ShadowPatch)
 #              - Deletes all recent chat conversations & disk artifacts
 #              - Clears the entire intent cache & cached data stores
 #              - Truncates application records in data.db (preserving schemas & alembic_version)
@@ -1044,63 +1044,6 @@ def clean_repair_tasks(
     return summary
 
 
-def clean_redis_patches(
-    dry_run: bool = False,
-    target_user: Optional[str] = None,
-    patch_ids: Optional[Set[str]] = None,
-) -> int:
-    """Clear patch:* and amc_repair:* keys from Redis if Redis is reachable."""
-    try:
-        import redis
-        from app.config import get_settings
-        settings = get_settings()
-        redis_url = getattr(settings, "redis_url", None) or os.getenv("REDIS_URL")
-        if redis_url:
-            client = redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=0.5, socket_timeout=0.5)
-        else:
-            client = redis.Redis(
-                host=getattr(settings, "redis_host", None) or os.getenv("REDIS_HOST", "localhost"),
-                port=int(getattr(settings, "redis_port", None) or os.getenv("REDIS_PORT", "6379")),
-                db=int(getattr(settings, "redis_db", 0) or os.getenv("REDIS_DB", "0")),
-                password=getattr(settings, "redis_password", None) or os.getenv("REDIS_PASSWORD"),
-                ssl=bool(getattr(settings, "redis_ssl", False) or os.getenv("REDIS_SSL", "").lower() in ("1", "true", "yes")),
-                decode_responses=True,
-                socket_connect_timeout=0.4,
-                socket_timeout=0.4,
-            )
-        client.ping()
-    except Exception:
-        return 0
-
-    deleted = 0
-    try:
-        for pattern in ("patch:*", "amc_repair:*"):
-            for key in client.scan_iter(match=pattern, count=200):
-                if target_user is not None:
-                    raw = client.get(key)
-                    if not raw:
-                        continue
-                    try:
-                        parsed = json.loads(raw)
-                    except Exception:
-                        continue
-                    pid = str(parsed.get("patch_id") or "")
-                    actors = _extract_patch_actors(raw)
-                    if target_user.strip().lower() not in actors and (not patch_ids or pid not in patch_ids):
-                        continue
-                deleted += 1
-                if not dry_run:
-                    client.delete(key)
-    except Exception:
-        pass
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
-    return deleted
-
-
 def clean_neo4j_shadow_patches(
     dry_run: bool = False,
     patch_ids: Optional[List[str]] = None,
@@ -1161,11 +1104,10 @@ def clean_repair_patches(
     repair_service_url: Optional[str] = DEFAULT_REPAIR_SERVICE_URL,
     skip_running_services: bool = False,
 ) -> Dict[str, Any]:
-    """Clear all repair/correction patches across data.db, memory, Redis, Neo4j ShadowPatch,
+    """Clear all repair/correction patches across data.db, memory, Neo4j ShadowPatch,
     Repair Engine microservice, and repair/governance audit logs."""
     summary: Dict[str, Any] = {
         "db_records_removed": {},
-        "redis_keys_removed": 0,
         "neo4j_shadow_patches_removed": 0,
         "repair_service_patches_removed": 0,
         "in_memory_layers_cleared": [],
@@ -1192,9 +1134,6 @@ def clean_repair_patches(
 
     if dry_run:
         summary["db_records_removed"]["correction_patches"] = len(target_patch_ids)
-        summary["redis_keys_removed"] = clean_redis_patches(
-            dry_run=True, target_user=target_user, patch_ids=set(target_patch_ids)
-        )
         summary["neo4j_shadow_patches_removed"] = clean_neo4j_shadow_patches(
             dry_run=True,
             patch_ids=None if target_user is None else target_patch_ids,
@@ -1228,18 +1167,13 @@ def clean_repair_patches(
     except Exception:
         pass
 
-    # 3. Direct Redis patch key cleanup
-    summary["redis_keys_removed"] = clean_redis_patches(
-        dry_run=False, target_user=target_user, patch_ids=set(target_patch_ids)
-    )
-
-    # 4. Neo4j ShadowPatch cleanup
+    # 3. Neo4j ShadowPatch cleanup
     summary["neo4j_shadow_patches_removed"] = clean_neo4j_shadow_patches(
         dry_run=False,
         patch_ids=None if target_user is None else target_patch_ids,
     )
 
-    # 5. Running Repair Engine microservice (if configured & reachable)
+    # 4. Running Repair Engine microservice (if configured & reachable)
     if not skip_running_services and repair_service_url:
         try:
             import httpx
@@ -1263,7 +1197,7 @@ def clean_repair_patches(
         except Exception:
             pass
 
-    # 6. Truncate repair & governance audit logs on full cleanup
+    # 5. Truncate repair & governance audit logs on full cleanup
     if target_user is None:
         audit_targets = [
             logs_dir / "governance_audit.jsonl",
@@ -2057,7 +1991,7 @@ def run_complete_cleanup(
                 print(" This operation will permanently delete:")
                 print("  1. All feedback entries, feedback issues, category counts & evaluation records")
                 print("  2. All repair tasks, repair proposals, reindex/outbox jobs & review_queue.db")
-                print("  3. All correction/repair patches (DB, memory, Redis, Repair Engine, Neo4j ShadowPatch)")
+                print("  3. All correction/repair patches (DB, memory, Repair Engine, Neo4j ShadowPatch)")
                 print("  4. All recent chat history, sessions & cached data")
                 print(f"  5. All data records in data.db & user accounts except '{keep_user}' (whose data is also cleared)")
                 print("  6. All __pycache__ directories and backend/repair logs (preserving schemas & configs)")
@@ -2130,7 +2064,7 @@ def run_complete_cleanup(
             )
             for tbl, cnt in rp_res["db_records_removed"].items():
                 print(f"  [OK] Table '{tbl}': removed {cnt} record(s)")
-            print(f"  [OK] Redis keys removed: {rp_res['redis_keys_removed']}, Neo4j ShadowPatch removed: {rp_res['neo4j_shadow_patches_removed']}, Repair Service removed: {rp_res['repair_service_patches_removed']}")
+            print(f"  [OK] Neo4j ShadowPatch removed: {rp_res['neo4j_shadow_patches_removed']}, Repair Service removed: {rp_res['repair_service_patches_removed']}")
 
             print("\n[Step 5/9] Clearing intent cache and associated cached data...")
             cache_res = clean_intent_cache(
@@ -2254,7 +2188,7 @@ def run_complete_cleanup(
                     repair_service_url=repair_service_url,
                     skip_running_services=skip_running_services,
                 )
-                print(f"  [OK] Patches removed: {rp_res['db_records_removed']} (Redis={rp_res['redis_keys_removed']}, Neo4j={rp_res['neo4j_shadow_patches_removed']}, RepairSvc={rp_res['repair_service_patches_removed']})")
+                print(f"  [OK] Patches removed: {rp_res['db_records_removed']} (Neo4j={rp_res['neo4j_shadow_patches_removed']}, RepairSvc={rp_res['repair_service_patches_removed']})")
 
             if do_repair_tasks:
                 print("\n[Selective] Clearing repair tasks, proposals & review_queue.db...")
@@ -2451,7 +2385,7 @@ def main():
         "--clear-patches",
         dest="clear_repair_patches",
         action="store_true",
-        help="Selectively clear correction/repair patches across data.db, memory, Redis, Neo4j ShadowPatch, and Repair Engine",
+        help="Selectively clear correction/repair patches across data.db, memory, Neo4j ShadowPatch, and Repair Engine",
     )
     parser.add_argument(
         "--dry-run",

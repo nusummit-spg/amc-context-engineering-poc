@@ -8,8 +8,8 @@ Wave 1.3 Batch B (B01): State Machine Implementation
 """
 import re
 import uuid
-from typing import Any, Dict, List, Optional
-from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
 from .config import RepairConfig
 from .schemas import CorrectionPatch, PatchStatus
 from .adapters.base import CacheAdapter
@@ -38,16 +38,23 @@ ALLOWED_TRANSITIONS = {
 }
 
 class CorrectionPatchLayer:
-    def __init__(self, config: RepairConfig, cache_adapter: CacheAdapter):
+    def __init__(
+        self,
+        config: RepairConfig,
+        cache_adapter: CacheAdapter,
+        metrics_callback: Optional[Callable[[str, str, bool], None]] = None,
+    ):
         """Initialize a new instance of CorrectionPatchLayer.
 
         Args:
             config (RepairConfig): Configuration dictionary or settings object.
             cache_adapter (CacheAdapter): The cache adapter.
+            metrics_callback (Optional[Callable]): Optional hook invoked on patch status transitions.
         """
         self.config = config
         self.cache = cache_adapter
-        self._prefix = config.redis_key_prefix
+        self._prefix = config.cache_key_prefix
+        self._metrics_callback = metrics_callback
 
     def _key(self, patch_id: str) -> str:
         """Key.
@@ -73,6 +80,8 @@ class CorrectionPatchLayer:
         provenance: Optional[Dict[str, Any]] = None,
         patch_id: Optional[str] = None,
         entity_name: Optional[str] = None,
+        active_corpus_version: Optional[str] = None,
+        active_dataset_version: Optional[str] = None,
     ) -> CorrectionPatch:
         """Create patch.
         
@@ -98,6 +107,12 @@ class CorrectionPatchLayer:
         orig = canonical_value if canonical_value is not None else original_value
         prov = dict(provenance or {})
         resolved_entity_name = entity_name or prov.get("entity_name")
+        ttl_days = int(getattr(self.config, "patch_ttl_days", 0) or 0)
+        expires_at = (
+            (datetime.now(timezone.utc) + timedelta(days=ttl_days)).isoformat()
+            if ttl_days > 0
+            else None
+        )
         
         # B01: All patches start PENDING, auto_approve ignored per REP-01
         patch = CorrectionPatch(
@@ -112,6 +127,9 @@ class CorrectionPatchLayer:
             status=PatchStatus.PENDING,  # B01: Always PENDING initially
             source=source,
             provenance=prov,
+            expires_at=expires_at,
+            active_corpus_version=active_corpus_version or prov.get("active_corpus_version"),
+            active_dataset_version=active_dataset_version or prov.get("active_dataset_version"),
         )
         
         await self.cache.set(self._key(patch_id), patch.to_dict())
@@ -167,7 +185,10 @@ class CorrectionPatchLayer:
             log_step_error(logger, "PATCH_TRANSITION_MISS", "Patch %s not found", patch_id)
             return False
         
-        # B01: Validate transition
+        # B01: Validate transition & expiry
+        if patch.is_expired() and new_status != PatchStatus.REJECTED:
+            raise StateTransitionError(f"Patch {patch_id} expired at {patch.expires_at}")
+
         allowed = ALLOWED_TRANSITIONS.get(patch.status, [])
         if new_status not in allowed:
             raise StateTransitionError(
@@ -184,6 +205,7 @@ class CorrectionPatchLayer:
         if new_status == PatchStatus.APPROVED:
             patch.approved_at = now
             patch.approved_by = actor
+            patch.expires_at = None
         elif new_status == PatchStatus.STAGED:
             patch.staged_at = now
         elif new_status == PatchStatus.VERIFIED:
@@ -192,18 +214,18 @@ class CorrectionPatchLayer:
                 patch.publication_receipt = receipt
         elif new_status == PatchStatus.ACTIVE:
             patch.activated_at = now
+            patch.expires_at = None
             if receipt:
                 patch.publication_receipt = receipt
         
         await self.cache.set(self._key(patch_id), patch.to_dict())
         
-        # B07: Record state transition metric (if metrics available)
-        try:
-            from app.services.publication_metrics import get_publication_metrics
-            metrics = get_publication_metrics()
-            metrics.record_state_transition(str(old_status), str(new_status), success=True)
-        except (ImportError, Exception):
-            pass  # Metrics not available in repair engine standalone mode
+        # Invoke optional metrics callback without hard-coupling to backend internals
+        if self._metrics_callback is not None:
+            try:
+                self._metrics_callback(str(old_status), str(new_status), True)
+            except Exception as metrics_exc:
+                log_step_warning(logger, "PATCH_METRICS_HOOK_WARN", "Metrics hook failed for %s: %s", patch_id, metrics_exc)
         
         log_step_info(
             logger,
@@ -247,12 +269,10 @@ class CorrectionPatchLayer:
             bool: True if condition is met or operation succeeded, False otherwise.
         """
         try:
-            # Transition to REJECTED first
+            # Keep REJECTED record in durable store/cache for audit & conflict-history inspection
             success = await self.transition_patch(patch_id, PatchStatus.REJECTED, actor=actor)
             if success:
-                # Then remove from cache (optional - could keep for audit)
-                await self.cache.delete(self._key(patch_id))
-                log_step_info(logger, "PATCH_LAYER_REJECTED", "Patch %s rejected and removed", patch_id)
+                log_step_info(logger, "PATCH_LAYER_REJECTED", "Patch %s transitioned to REJECTED", patch_id)
             return success
         except StateTransitionError as e:
             log_step_error(logger, "PATCH_REJECT_INVALID", "Cannot reject %s: %s", patch_id, e)
@@ -297,7 +317,9 @@ class CorrectionPatchLayer:
             if data:
                 status = data.get("status", "PENDING")
                 if status == "PENDING" or status == PatchStatus.PENDING.value:
-                    pending.append(CorrectionPatch(**data))
+                    p = CorrectionPatch(**data)
+                    if not p.is_expired():
+                        pending.append(p)
         return pending
 
     async def get_all_approved(self) -> List[CorrectionPatch]:
@@ -385,14 +407,16 @@ class CorrectionPatchLayer:
         self,
         entity_id: Optional[str] = None,
         query_text: Optional[str] = None,
+        corpus_version: Optional[str] = None,
     ) -> List[CorrectionPatch]:
         """Retrieve ACTIVE patches that can serve in answers.
         
-        B01: Only returns patches where can_serve() is True (ACTIVE + verified + receipt).
+        B01: Only returns patches where can_serve() is True (ACTIVE + verified + receipt + not expired).
 
         Args:
             entity_id (Optional[str]): Unique identifier of the entity.
             query_text (Optional[str]): Optional user query text for query-level matching.
+            corpus_version (Optional[str]): Optional active corpus version to enforce version matching.
 
         Returns:
             List[CorrectionPatch]: List of resulting items or records.
@@ -406,8 +430,8 @@ class CorrectionPatchLayer:
             if data:
                 p = CorrectionPatch(**data)
                 
-                # B01: Use can_serve() method
-                if not p.can_serve():
+                # B01: Use can_serve() method (checks ACTIVE, receipt, verified_at, expires_at, corpus_version)
+                if not p.can_serve(corpus_version=corpus_version):
                     continue
                 
                 # Entity matching

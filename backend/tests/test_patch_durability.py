@@ -2,7 +2,7 @@
 
 Regression for: feedback -> second-reviewer approval -> promote -> the next query is repaired, but the same query
 asked later returns the original wrong answer while the issue stays RESOLVED and the patch stays "active" in the
-records. Cause: the serving copy of a patch lived only in process memory (Redis absent), so a restart, a --reload or
+records. Cause: the serving copy of a patch lived only in process memory, so a restart, a --reload or
 another worker lost it; and promotion cleared the answer cache only in the process that handled the request.
 """
 import asyncio
@@ -27,8 +27,8 @@ def session_factory(tmp_path):
 
 
 def _layer(session_factory):
-    """A fresh layer = a fresh process / worker: nothing in memory, no Redis."""
-    return CorrectionPatchLayer(redis_client=None, session_factory=session_factory)
+    """A fresh layer = a fresh process / worker: nothing in memory."""
+    return CorrectionPatchLayer(session_factory=session_factory)
 
 
 def _promote(layer, patch_id):

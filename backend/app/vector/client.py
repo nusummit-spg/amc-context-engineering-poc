@@ -57,12 +57,13 @@ class VectorStore:
         self._embedder = TextEmbedding(model_name=settings.embedding_model)
         self._corpus_version = corpus_version or getattr(settings, "active_corpus_version", "v2_baseline_20260814")
         
+        self._explicit_faiss_dir = bool(faiss_dir)
         if faiss_dir:
             self._dir = faiss_dir
         else:
             candidates = [
-                os.path.join("./data/vector_store", self._corpus_version),
                 os.path.join(str(Path(__file__).resolve().parent.parent.parent / "data" / "vector_store"), self._corpus_version),
+                os.path.join("./data/vector_store", self._corpus_version),
                 os.path.join(str(Path(__file__).resolve().parent.parent.parent.parent / "data" / "vector_store"), self._corpus_version),
                 settings.faiss_dir,
             ]
@@ -125,7 +126,16 @@ class VectorStore:
                     self._index = raw_idx
                 with open(self._payload_path, "r", encoding="utf-8") as f:
                     self._payloads = {int(k): v for k, v in json.load(f).items()}
-                self._next_id = (max(self._payloads) + 1) if self._payloads else 0
+                index_max_id = -1
+                if self._index is not None and self._index.ntotal > 0 and hasattr(self._index, "id_map"):
+                    try:
+                        id_arr = faiss.vector_to_array(self._index.id_map)
+                        if len(id_arr) > 0:
+                            index_max_id = int(id_arr.max())
+                    except Exception:
+                        index_max_id = max(int(self._index.ntotal) - 1, -1)
+                payload_max_id = max(self._payloads) if self._payloads else -1
+                self._next_id = max(payload_max_id, index_max_id) + 1
                 logger.info("Loaded FAISS index (%d vectors) from %s", self._index.ntotal, self._dir)
             except Exception as exc:
                 logger.warning("Failed to load FAISS index or payloads from %s: %s. Re-initializing empty.", self._dir, exc)
@@ -133,8 +143,11 @@ class VectorStore:
                 self._payloads = {}
                 self._next_id = 0
 
-        # Auto-hydrate from amc_master baseline if index is empty or unpopulated
-        if self._index is None or self._index.ntotal == 0 or len(self._payloads) == 0:
+        # Auto-hydrate from amc_master baseline only when using default store without explicit faiss_dir
+        if (
+            not getattr(self, "_explicit_faiss_dir", False)
+            and (self._index is None or self._index.ntotal == 0 or len(self._payloads) == 0)
+        ):
             from pathlib import Path
             import pickle
             base_engine_dir = Path(__file__).resolve().parent.parent / "engine" / "faiss_indexes" / "amc_master"
@@ -194,6 +207,12 @@ class VectorStore:
                 self._payloads = {}
                 self._next_id = 0
                 logger.info("Initialized empty in-memory FAISS index at %s", self._dir)
+
+        if self._index is None:
+            self._index = self._new_index()
+            self._payloads = {}
+            self._next_id = 0
+            logger.info("Initialized empty FAISS index at %s", self._dir)
 
     def _persist(self) -> None:
         """Atomically persist FAISS index and payloads using temp files + os.replace."""
@@ -276,6 +295,22 @@ class VectorStore:
 
     # ---------- indexing (WS2 batch embedding pipeline) ----------
 
+    def _allocate_ids_locked(self, count: int) -> np.ndarray:
+        """Allocate non-overlapping monotonic FAISS IDs (must be called under self._lock)."""
+        if count <= 0:
+            return np.asarray([], dtype="int64")
+        max_id = max([self._next_id - 1] + list(self._payloads.keys()) + [-1])
+        if self._index is not None and self._index.ntotal > 0 and hasattr(self._index, "id_map"):
+            try:
+                id_arr = faiss.vector_to_array(self._index.id_map)
+                if len(id_arr) > 0:
+                    max_id = max(max_id, int(id_arr.max()))
+            except Exception:
+                pass
+        start = max_id + 1
+        self._next_id = start + count
+        return np.arange(start, start + count, dtype="int64")
+
     async def index_chunks(self, chunks: list[Chunk], document_meta: dict) -> int:
         """Index chunks.
 
@@ -296,22 +331,23 @@ class VectorStore:
             self.ensure_collection()
         vectors = await self.embed_async([c.text for c in chunks])
         matrix = self._matrix(vectors)
-        ids = np.arange(self._next_id, self._next_id + len(chunks), dtype="int64")
 
         async with self._lock:
+            ids = self._allocate_ids_locked(len(chunks))
             await asyncio.to_thread(self._index.add_with_ids, matrix, ids)
             for fid, chunk in zip(ids.tolist(), chunks):
                 self._payloads[fid] = {
                     "chunk_id": chunk.chunk_id,
                     "document_id": chunk.document_id,
-                    "document_version_id": getattr(chunk, "document_version_id", None),
-                    "source_id": getattr(chunk, "source_id", None),
-                    "content_sha256": getattr(chunk, "content_sha256", None),
+                    "document_version_id": getattr(chunk, "document_version_id", None) or document_meta.get("document_version_id"),
+                    "source_id": getattr(chunk, "source_id", None) or document_meta.get("source_id"),
+                    "content_sha256": getattr(chunk, "content_sha256", None) or document_meta.get("content_sha256"),
                     "source_filename": getattr(chunk, "source_filename", None) or document_meta.get("filename"),
+                    "canonical_path": document_meta.get("canonical_path"),
                     "page_start": getattr(chunk, "page_start", None),
                     "page_end": getattr(chunk, "page_end", None),
                     "section_locator": getattr(chunk, "section_locator", None),
-                    "corpus_version": getattr(chunk, "corpus_version", None) or self._corpus_version,
+                    "corpus_version": getattr(chunk, "corpus_version", None) or document_meta.get("corpus_version") or self._corpus_version,
                     "legacy_parent_id": getattr(chunk, "legacy_parent_id", None),
                     "document_title": document_meta.get("title") or document_meta.get("filename"),
                     "doc_type": document_meta.get("doc_type"),
@@ -323,7 +359,6 @@ class VectorStore:
                     "taxonomy_paths": chunk.taxonomy_paths,
                     "entity_ids": chunk.entity_ids,
                 }
-            self._next_id += len(chunks)
             await asyncio.to_thread(self._persist)
         return len(chunks)
 
@@ -347,10 +382,10 @@ class VectorStore:
         texts = [doc.get("text", "") for doc in documents]
         vectors = await self.embed_async(texts)
         matrix = self._matrix(vectors)
-        ids = np.arange(self._next_id, self._next_id + len(documents), dtype="int64")
 
         chunk_ids: list[str] = []
         async with self._lock:
+            ids = self._allocate_ids_locked(len(documents))
             await asyncio.to_thread(self._index.add_with_ids, matrix, ids)
             for fid, doc in zip(ids.tolist(), documents):
                 cid = doc.get("chunk_id") or doc.get("id") or f"doc_{fid}"
@@ -369,7 +404,6 @@ class VectorStore:
                     "taxonomy_paths": doc.get("taxonomy_paths") or meta.get("taxonomy_paths") or [],
                     "entity_ids": doc.get("entity_ids") or meta.get("entity_ids") or [],
                 }
-            self._next_id += len(documents)
             await asyncio.to_thread(self._persist)
         return chunk_ids
 
@@ -701,7 +735,11 @@ class VectorStore:
             raise RuntimeError('legacy FAISS metadata read forbidden in verified mode')
         chunks = []
         for p in self._payloads.values():
-            if p.get("document_id") != document_id:
+            if (
+                p.get("document_id") != document_id
+                and p.get("source_filename") != document_id
+                and p.get("source_id") != document_id
+            ):
                 continue
             doc_user = p.get("user_id")
             if user_id:
@@ -715,7 +753,13 @@ class VectorStore:
                     continue
             elif doc_tenant is not None:
                 continue
-            chunks.append({"chunk_id": p["chunk_id"], "text": p.get("text", ""), "order": p.get("order", 0)})
+            chunks.append({
+                "chunk_id": p["chunk_id"],
+                "text": p.get("text", ""),
+                "order": p.get("order", 0),
+                "document_version_id": p.get("document_version_id"),
+                "source_id": p.get("source_id"),
+            })
         return sorted(chunks, key=lambda c: c["order"])
 
     async def ingest_synthetic_patch_chunk(
@@ -795,8 +839,16 @@ class VectorStore:
                     break
             if found_key is not None:
                 del self._payloads[found_key]
+                if self._index is not None and hasattr(self._index, "remove_ids"):
+                    try:
+                        await asyncio.to_thread(
+                            self._index.remove_ids,
+                            np.array([found_key], dtype="int64"),
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to remove FAISS vector %s for patch %s: %s", found_key, patch_id, exc)
                 await asyncio.to_thread(self._persist)
-                logger.info("Evicted synthetic vector chunk for patch %s", patch_id)
+                logger.info("Evicted synthetic vector chunk for patch %s (fid=%s)", patch_id, found_key)
                 return True
         return False
 
@@ -849,6 +901,61 @@ class VectorStore:
                 logger.info("B03: Deleted document by exact chunk_id %s", chunk_id)
                 return True
         return False
+
+    async def delete_by_document_id(
+        self,
+        document_id: str,
+        document_version_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+    ) -> int:
+        """Delete all vector chunks belonging to a document (or specific document_version_id)."""
+        from amc_publication.vector_bridge28 import verified_mode
+        if verified_mode() == 'enforce':
+            raise RuntimeError('legacy direct vector mutation forbidden in verified mode')
+        target_doc = (document_id or "").strip()
+        target_ver = (document_version_id or "").strip() or None
+        target_src = (source_id or "").strip() or None
+        if not target_doc and not target_src:
+            return 0
+
+        async with self._lock:
+            matched_fids: list[int] = []
+            for fid, payload in list(self._payloads.items()):
+                if not isinstance(payload, dict):
+                    continue
+                p_doc = str(payload.get("document_id") or "").strip()
+                p_src = str(payload.get("source_id") or "").strip()
+                p_ver = str(payload.get("document_version_id") or "").strip()
+                doc_match = bool(target_doc and p_doc == target_doc) or bool(target_src and p_src == target_src)
+                if not doc_match:
+                    continue
+                if target_ver and p_ver and p_ver != target_ver:
+                    continue
+                matched_fids.append(fid)
+
+            if not matched_fids:
+                return 0
+
+            for fid in matched_fids:
+                self._payloads.pop(fid, None)
+
+            if self._index is not None and hasattr(self._index, "remove_ids"):
+                try:
+                    await asyncio.to_thread(
+                        self._index.remove_ids,
+                        np.array(matched_fids, dtype="int64"),
+                    )
+                except Exception as exc:
+                    logger.warning("Failed removing FAISS IDs for document %s: %s", document_id, exc)
+
+            await asyncio.to_thread(self._persist)
+            logger.info(
+                "Deleted %d vector chunks for document=%s (version=%s)",
+                len(matched_fids),
+                document_id,
+                document_version_id,
+            )
+            return len(matched_fids)
 
     async def reindex_documents(
         self,
@@ -906,12 +1013,11 @@ class VectorStore:
 
                 vectors = await self.embed_async([d.get("text", "") for d in reembed_docs])
                 matrix = self._matrix(vectors)
-                new_ids = np.arange(self._next_id, self._next_id + len(reembed_docs), dtype="int64")
+                new_ids = self._allocate_ids_locked(len(reembed_docs))
                 await asyncio.to_thread(self._index.add_with_ids, matrix, new_ids)
                 for fid, doc in zip(new_ids.tolist(), reembed_docs):
                     doc["order"] = doc.get("order", fid)
                     self._payloads[fid] = doc
-                self._next_id += len(reembed_docs)
                 await asyncio.to_thread(self._persist)
 
             index_ntotal = int(self._index.ntotal)
@@ -1158,6 +1264,19 @@ class UserScopedVectorStore:
         eff_user = user_id if user_id is not None else self.user_id
         eff_tenant = tenant_id if tenant_id is not None else self.tenant_id
         return await self.client.get_document_chunks(document_id, user_id=eff_user, tenant_id=eff_tenant)
+
+    async def delete_by_document_id(
+        self,
+        document_id: str,
+        document_version_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+    ) -> int:
+        """Delete chunks for a document from the underlying base vector store."""
+        return await self.client.delete_by_document_id(
+            document_id=document_id,
+            document_version_id=document_version_id,
+            source_id=source_id,
+        )
 
     def __getattr__(self, name: str) -> Any:
         """Special dunder method for getattr.

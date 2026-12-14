@@ -5,10 +5,10 @@
 #
 # ===========================================================================
 
-"""WS3 — /docs endpoints: document metadata + chunk content for the UI modals."""
-from fastapi import APIRouter, Depends
+"""WS3 — /docs endpoints: document metadata, chunk inspection, and deletion."""
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.deps import Container, get_container
+from app.api.deps import Container, CurrentUser, get_container
 from app.core.errors import NotFoundError
 from app.models.api import DocumentDetailOut, DocumentSummaryOut
 
@@ -73,3 +73,37 @@ async def get_document(document_id: str, container: Container = Depends(get_cont
         taxonomy_paths=match.get("taxonomy_paths", []),
         chunks=chunks,
     )
+
+
+@router.delete("/{document_id}")
+async def delete_document(
+    document_id: str,
+    current_user: CurrentUser,
+    delete_source_file: bool = Query(default=True),
+    container: Container = Depends(get_container),
+):
+    """Delete a document from FAISS, Neo4j graph, SQLite registry, and source_docs/."""
+    from app.api.routes.legacy_guard31 import reject_legacy_in_verified_mode
+    reject_legacy_in_verified_mode(route="/docs/{document_id}")
+    role = (current_user.role or "").lower()
+    if "admin" not in role and "compliance" not in role:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document deletion requires admin or compliance_officer role",
+        )
+    from app.services.document_registry import delete_document_everywhere
+    from app.retrieval.cache import get_semantic_cache
+
+    result = await delete_document_everywhere(
+        document_id,
+        vector_store=container.vector,
+        graph_client=container.graph,
+        delete_source_file=delete_source_file,
+    )
+    if not result.get("deleted"):
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=result.get("error"))
+    try:
+        get_semantic_cache().invalidate()
+    except Exception:
+        pass
+    return result

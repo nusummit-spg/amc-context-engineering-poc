@@ -7,8 +7,9 @@ from .schemas import CorrectionPatch, EvaluationResult, GovernanceBatchReport
 from .patch_layer import CorrectionPatchLayer
 from .evaluator import TieredEvaluator
 from .governance import GovernanceBatch
+from .conflict_resolver import PatchConflictResolver
 from .adapters.base import CacheAdapter, GraphAdapter
-from .adapters.cache import MemoryCacheAdapter, MemoryAdapter, RedisAdapter
+from .adapters.cache import MemoryCacheAdapter, MemoryAdapter, SQLiteCacheAdapter
 from .adapters.graph import MemoryGraphAdapter, Neo4jAdapter
 
 from .logging import (
@@ -32,11 +33,12 @@ __all__ = [
     "CorrectionPatchLayer",
     "TieredEvaluator",
     "GovernanceBatch",
+    "PatchConflictResolver",
     "CacheAdapter",
     "GraphAdapter",
     "MemoryCacheAdapter",
     "MemoryAdapter",
-    "RedisAdapter",
+    "SQLiteCacheAdapter",
     "MemoryGraphAdapter",
     "Neo4jAdapter",
     "setup_repair_logging",
@@ -78,6 +80,7 @@ class RepairEngine:
         self.patch_layer = CorrectionPatchLayer(self.config, self.cache)
         self.evaluator = TieredEvaluator(self.config)
         self.governance = GovernanceBatch(self.config, self.patch_layer, self.graph)
+        self.conflict_resolver = PatchConflictResolver()
 
     async def add_correction(
         self,

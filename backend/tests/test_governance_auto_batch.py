@@ -757,17 +757,3 @@ async def test_tcs_query_matches_scheme_patch_and_rewrites_nbsp_percent_stream(m
     assert complete_ev["trace"]["patches_applied"] == 1
     assert "19.0" in streamed_text
     assert "18.4" not in streamed_text
-
-
-def test_aws_redis_settings_fields_accepted():
-    """Settings preserves AWS ElastiCache Redis fields instead of dropping them as extra env vars."""
-    s = Settings(
-        redis_host="amc.redis.cache.amazonaws.com",
-        redis_port=6380,
-        redis_ssl=True,
-        redis_url="rediss://amc.redis.cache.amazonaws.com:6380/0",
-    )
-    assert s.redis_host == "amc.redis.cache.amazonaws.com"
-    assert s.redis_port == 6380
-    assert s.redis_ssl is True
-    assert s.redis_url == "rediss://amc.redis.cache.amazonaws.com:6380/0"

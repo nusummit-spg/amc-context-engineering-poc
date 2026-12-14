@@ -18,3 +18,4 @@ from app.schemas.graph_mutations_table import GraphMutation
 from app.schemas.revoked_token import RevokedToken
 from app.schemas.reindex_jobs_table import ReindexJob
 from app.schemas.outbox_events_table import OutboxEvent
+from app.schemas.documents_registry_table import IngestedDocument, DocumentVersionRecord, IngestJobRecord

@@ -1,130 +1,370 @@
 {
-  "82590a8a0eb1258ed93de304e1d7c097c1768b6d403a68dedfc85f4783c8960e": {
-    "document_version_id": "82590a8a0eb1258ed93de304e1d7c097c1768b6d403a68dedfc85f4783c8960e",
+  "corpus_version": "v2_baseline_20260814",
+  "entries": {
+    "c49546eb5992142d3637388fec9c3a2a7368ba968d197352972a2c713dd8760b": {
+      "source_id": "c49546eb5992142d3637388fec9c3a2a7368ba968d197352972a2c713dd8760b",
+      "document_id": "182087b691d1f74d1c4a5173f09d3d421050d4f2967dbd362c9704403071f332",
+      "document_version_id": "288794b7d2d2e8180b85fab0b90fc41955b90f3c6a44dd3c8bf6ea7589faecfa",
+      "content_sha256": "4b34269f7bce4d6ac0b9a8cc21b5598342479d5448d47476b8b2faba8321434a",
+      "path": "docx/HDFC_AMC_Corporate_Profile_and_Scheme_Disclosures.docx",
+      "stage": "ACTIVATED",
+      "chunk_count": 2,
+      "updated_at": "2026-12-11T11:50:36.310630+00:00"
+    },
+    "e1d6cf1e2c4f6eb41700845bc3c64df56a3d158c3ac5b5903d2e65a59e8212e8": {
+      "source_id": "e1d6cf1e2c4f6eb41700845bc3c64df56a3d158c3ac5b5903d2e65a59e8212e8",
+      "document_id": "04ae4440dbfd3d765b58fd5e6ff8e6e80d5fba04e059e8285ca37c5b5c088b01",
+      "document_version_id": "20f9a9f99f1f5239409ce06b246cf531c83858838968ae981c34beecc5797848",
+      "content_sha256": "a8d7ad9655344a064278528449f4f3cb405e5b28d5803d432d6bf36a57a0879c",
+      "path": "docx/Nippon_Life_India_AMC_Business_Performance_Report.docx",
+      "stage": "ACTIVATED",
+      "chunk_count": 2,
+      "updated_at": "2026-12-11T11:50:36.339510+00:00"
+    },
+    "ef4ea8234edee9741c37c8213c5b07c3e6c27296779ee9909e49dc9185cfd338": {
+      "source_id": "ef4ea8234edee9741c37c8213c5b07c3e6c27296779ee9909e49dc9185cfd338",
+      "document_id": "5ce2d64abe4e18fbb9a358a26734ec340b9f3ba1d64a7df35a05b61f73970641",
+      "document_version_id": "62c7adf8cd2f0649b5a394c892e8d5e141bed967b5ec2257d0e75874a1492812",
+      "content_sha256": "0c2a7ac9798dc9ad020c8ef8519b4d1b471be2a7337108a31ac9a576b959f0c8",
+      "path": "docx/Portfolio_Management_Project_Report.docx",
+      "stage": "ACTIVATED",
+      "chunk_count": 3,
+      "updated_at": "2026-12-11T11:50:36.354491+00:00"
+    },
+    "745e28e8efbbf190d14109567c5865392ba6803b6be02304601d7562ff92395b": {
+      "source_id": "745e28e8efbbf190d14109567c5865392ba6803b6be02304601d7562ff92395b",
+      "document_id": "c3e8aee92fbede1fe80c14463700816c7965c297d96f3955c04ea0cc200b5883",
+      "document_version_id": "45ba5d1a099c5b0591b7ae8bf57da134104e9a813279449fb0e78dd68088b66d",
+      "content_sha256": "cfadae0bd73907e1a638f869a2fbe765508178e6871e4973353800713ef3d45b",
+      "path": "docx/TCS_Equity_Research_Report.docx",
+      "stage": "ACTIVATED",
+      "chunk_count": 2,
+      "updated_at": "2026-12-11T11:50:36.367967+00:00"
+    },
+    "ca68b9b56ea76ed756be03c1a15430103e723eba98bd5040fa0880c4c347b643": {
+      "source_id": "ca68b9b56ea76ed756be03c1a15430103e723eba98bd5040fa0880c4c347b643",
+      "document_id": "2379abbeed0af74a3ae12c693c3126e7e506e725bec63b92a001eb05215fa19a",
+      "document_version_id": "8de62a6221f96bc39f92fbdb333797ef8c3307e95a74c1698c5b7fd8e1954166",
+      "content_sha256": "ad4b9c008dea40465eff3e71659556a97a2993990f46dabc7eafda90394eb038",
+      "path": "docx/UTI_AMC_Asset_Management_and_Governance_Review.docx",
+      "stage": "ACTIVATED",
+      "chunk_count": 2,
+      "updated_at": "2026-12-11T11:50:36.381995+00:00"
+    },
+    "10d5ed544f463b880aa4656dbf6f9753ac55db5c1cc291541df11bbb4f5905c9": {
+      "source_id": "10d5ed544f463b880aa4656dbf6f9753ac55db5c1cc291541df11bbb4f5905c9",
+      "document_id": "bfca2ef465d4e4b7eda51c5bbc32dda42055db7fee0c638ee4ff512177aba19c",
+      "document_version_id": "c3ec713b4eb276d8bfd081a3cad6516b055ac7e76e407ac110e66c2afd0eec08",
+      "content_sha256": "1ae0e54717b654f364627dea7e88ca8fbfb9723fd288ad45f3857b7d4e475b8d",
+      "path": "emails/EMAIL_PPFAS_Mutual_Fund_Outreach_April_2026.eml",
+      "stage": "ACTIVATED",
+      "chunk_count": 12,
+      "updated_at": "2026-12-11T11:50:36.395548+00:00"
+    },
+    "ad72e5b3d294f94cbeace228d8d6ca016718ec4500f405383c99d8119ae8b31b": {
+      "source_id": "ad72e5b3d294f94cbeace228d8d6ca016718ec4500f405383c99d8119ae8b31b",
+      "document_id": "8fcabfe94d8ff507bfb9c8289cf5726c96e5aa26ee297ded0d41f06960640852",
+      "document_version_id": "febd17c10d712fed379757f4f12eed414544bf65ed3f4b3438d0079ddf6bde39",
+      "content_sha256": "8b1f35198d0e65d015c82dbc51f1d2535950cc87bb562de96e5896adcbb2a255",
+      "path": "emails/EMAIL_PPFAS_Mutual_Fund_Outreach_July_2026.eml",
+      "stage": "ACTIVATED",
+      "chunk_count": 13,
+      "updated_at": "2026-12-11T11:50:36.414523+00:00"
+    },
+    "3449ddc9d8d486abe62e8dd40c7ae3b25ada46372c88f19dc5bb43ad6a49474f": {
+      "source_id": "3449ddc9d8d486abe62e8dd40c7ae3b25ada46372c88f19dc5bb43ad6a49474f",
+      "document_id": "bbadab47aadc2c5588af599a5d8adf3e0f147752ffbbbbfcf8163bc953b65246",
+      "document_version_id": "5b94341296c20e925069dcabfb03e5db52c6edde1dcccc1ac93615e001320087",
+      "content_sha256": "0c63c40e36acd8e1c72e85e80b07d8ebb311180e8876720b88e24bdb7f84656a",
+      "path": "emails/EMAIL_PPFAS_Mutual_Fund_Outreach_June_2026.eml",
+      "stage": "ACTIVATED",
+      "chunk_count": 12,
+      "updated_at": "2026-12-11T11:50:36.429717+00:00"
+    },
+    "176bf74172f211f7414a9bbab68044e655c024018c8645cc371a4c22bffe8e53": {
+      "source_id": "176bf74172f211f7414a9bbab68044e655c024018c8645cc371a4c22bffe8e53",
+      "document_id": "1f1117f38a8c5c779f7090bd64969de3ea5218978219764eed500369c3f1afa6",
+      "document_version_id": "bd3ee6b607054107f46156620a68f6e2b6d0b1dab4e32d829e1747e38e417ba7",
+      "content_sha256": "8acc63a9a185ccf898c0863df03f4e01025710ddd35d4653ef7ae3f26686603d",
+      "path": "emails/EMAIL_PPFAS_Mutual_Fund_Outreach_May_2026.eml",
+      "stage": "ACTIVATED",
+      "chunk_count": 12,
+      "updated_at": "2026-12-11T11:50:36.447972+00:00"
+    },
+    "81fd7f7a8734b3d1080c4d9f6423c6423d7e3f2ccc88951943e2f8d8539685f6": {
+      "source_id": "81fd7f7a8734b3d1080c4d9f6423c6423d7e3f2ccc88951943e2f8d8539685f6",
+      "document_id": "6f7663ab65f06ea70e613b18cb99a8a51668d0e869e585d8d09dd9761763d317",
+      "document_version_id": "f271ba476566f32789644dc8bc69198dc9578c765b05e2a7f9c2de790c95ce3d",
+      "content_sha256": "ef66d1748775a6e6673268f165c436d8b0a02fb8d58d1c25203b2bb9958a83c7",
+      "path": "emails/EMAIL_PPFAS_Mutual_Fund_Outreach_September_2026.eml",
+      "stage": "ACTIVATED",
+      "chunk_count": 12,
+      "updated_at": "2026-12-11T11:50:36.463951+00:00"
+    },
+    "5f12b7f4efa773c8271e4a981ea0188434868ea0a9e4a0d4e3500848c03f6d15": {
+      "source_id": "5f12b7f4efa773c8271e4a981ea0188434868ea0a9e4a0d4e3500848c03f6d15",
+      "document_id": "f1103703fedcf2308061fb32f64bde3ca75896d46aa84235eb8f74156ea31d16",
+      "document_version_id": "eaa38049b71c79147ffded574c40319d14951425f65cd3fea2e0347915dfffdf",
+      "content_sha256": "e72e7cdaa36581ca039a0005275f4641e2a190cbc5301649bd3c787c79058aa1",
+      "path": "pdf/Adani_Portfolio_H1FY25_ESG.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 68,
+      "updated_at": "2026-12-11T11:50:36.479043+00:00"
+    },
+    "93f187743bf50e1af80f9574932fa76d1aeaee4a0e4081ae3ec203d1f9e58248": {
+      "source_id": "93f187743bf50e1af80f9574932fa76d1aeaee4a0e4081ae3ec203d1f9e58248",
+      "document_id": "0bc66fcd6a26d03220070ae8954fe19f1aa7510dfe8bb41c09a5798f8b0d4774",
+      "document_version_id": "e84b19db64e9b3f62fe0ea577053a6d043b5f26968f52d649ce0ea7733ee3eb1",
+      "content_sha256": "07049a7d39c1fa210364584bd467cb1846cb9d904fd8b5db2298e9e9e98bf08c",
+      "path": "pdf/AEL_Annual_Return_FY_2024.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 136,
+      "updated_at": "2026-12-11T11:50:36.494369+00:00"
+    },
+    "1460ffeb3d7b63251c68ae27b6fc6df7abd7a133e8d8a7e4bc8aa06a3cc0f7fe": {
+      "source_id": "1460ffeb3d7b63251c68ae27b6fc6df7abd7a133e8d8a7e4bc8aa06a3cc0f7fe",
+      "document_id": "1655c22bb4a58f452fc5166912d10e8c55c56a60f2c8c295ca7decf714448fa4",
+      "document_version_id": "f2d53fefeffc8f0660d6f4c4a6cd270956bbbe8a9849ea0380021c85285a5c61",
+      "content_sha256": "93749deeb3a45d5975c93e6c945814157e9adbfca2076bd5e8f8a40c403c7cf3",
+      "path": "pdf/AEL_AR_FY24.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 3578,
+      "updated_at": "2026-12-11T11:50:36.510432+00:00"
+    },
+    "c2bc0b2959ed3c82b34dba6e39579bebed02f355aa4e5a8210b739303ff3b229": {
+      "source_id": "c2bc0b2959ed3c82b34dba6e39579bebed02f355aa4e5a8210b739303ff3b229",
+      "document_id": "a9488dd25b170a1f2f62dc5a39ab0cec202692ad98bdc492f3eaf54e26ec6a9d",
+      "document_version_id": "d55786b1e06fa99c1fda701dbd7e598fcb425fea7015de3b8fdf58a284fd6f1f",
+      "content_sha256": "d1d4df800604a4bf9e25a1256b84f7f5cc8d73187a1f9f12dda5bbf038de3716",
+      "path": "pdf/AEL_Earnings_Call_Q1_FY19.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 24,
+      "updated_at": "2026-12-11T11:50:36.525445+00:00"
+    },
+    "a45ab34961e782d61f10767e7863b4d955324baffecfe8a21f9bc8cb1f7c2d49": {
+      "source_id": "a45ab34961e782d61f10767e7863b4d955324baffecfe8a21f9bc8cb1f7c2d49",
+      "document_id": "6aeefef202ebfcd3e1ee5a58517eb20259c75fa18a41be176cd36166dd7b9706",
+      "document_version_id": "457da30c139179242cc9443dbd2b559cbf6c298b28bd389fe4a7ff2b6b628635",
+      "content_sha256": "b427b5d514d5b7baa7f4c97d94135377277ce7f8a1ab2d8d1e85132e164ad2ec",
+      "path": "pdf/AEL_Earnings_Call_Q4_FY24.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 61,
+      "updated_at": "2026-12-11T11:50:36.540934+00:00"
+    },
+    "74885e39493057617cc21775d32ae97f1cd03d29faeecf29ee7534e740884cbd": {
+      "source_id": "74885e39493057617cc21775d32ae97f1cd03d29faeecf29ee7534e740884cbd",
+      "document_id": "12eb22303b2d0ea1bacb80981e4d1ae0ee311f6a841901e3f140a08f81a1baf7",
+      "document_version_id": "00dd90a30815e3fbac1b3ce768e2f4bba82b63fb9f8fcad9bce58685a3b5037c",
+      "content_sha256": "378597ba803a4cb4a8bc716f76505bb806b03a0c6d4a8af56cb245bba8302ef9",
+      "path": "pdf/April 2024.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 23,
+      "updated_at": "2026-12-11T11:50:36.556548+00:00"
+    },
+    "c90b745aa24cc3064da83b1cf3f1c0538bb36fca91d274170d6939e42234d419": {
+      "source_id": "c90b745aa24cc3064da83b1cf3f1c0538bb36fca91d274170d6939e42234d419",
+      "document_id": "a646e909ace140f5d8d690562e438b9b3a5172c37d5359171f9c464c752ac5b8",
+      "document_version_id": "a1e0cf52b2e25497a953a7c1f787d859a2ee1e5b86b461e7355c3e11dbb9d6d0",
+      "content_sha256": "0db8a6ba629158f839086773f5bd35f09c105a561bebf6fede71a0c2be648704",
+      "path": "pdf/April 2025.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 24,
+      "updated_at": "2026-12-11T11:50:36.573386+00:00"
+    },
+    "f2e4cbf80bac64b1d4d135a02a74b59763fc2d5aad2be5fafc7aecaecd813660": {
+      "source_id": "f2e4cbf80bac64b1d4d135a02a74b59763fc2d5aad2be5fafc7aecaecd813660",
+      "document_id": "b11f0b73f46e48791525430c180635ae5a70eb3bf410805f8c0c4a29b22f354f",
+      "document_version_id": "faa56277843edb693afa1dbc92c4eb47e421fb9214366e5898680f2cf12b9f6e",
+      "content_sha256": "1b96b9eb3b54c3c34c65a41612e48cc4ede8eec959493494a5a31053c32a0fa3",
+      "path": "pdf/Borrowing by Mutual Funds.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 6,
+      "updated_at": "2026-12-11T11:50:36.591269+00:00"
+    },
+    "ed92ef59b27dd2526ca9e68c49c8f43b85fb8b93431fd4332c7c7e7dbe6a1172": {
+      "source_id": "ed92ef59b27dd2526ca9e68c49c8f43b85fb8b93431fd4332c7c7e7dbe6a1172",
+      "document_id": "8682ee38b70c0f1f38bd30cfa8254355e841d439d20edb4ee9c05adc285e5872",
+      "document_version_id": "18cae0a51ceae8bf962d5a81d254220dffbd7ebee713a8ac7849f4ed6c3248be",
+      "content_sha256": "fd065b178d50f9576cec54cafdffc9a320fe531da6f414e8f40a9301978875d3",
+      "path": "pdf/Categorization and Rationalization of Mutual Fund Schemes.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 169,
+      "updated_at": "2026-12-11T11:50:36.603824+00:00"
+    },
+    "2bdca466968ebe8a030c7959b9f141fc82e3fb4a2158682ac82e8fd18b6080fb": {
+      "source_id": "2bdca466968ebe8a030c7959b9f141fc82e3fb4a2158682ac82e8fd18b6080fb",
+      "document_id": "f397011c734f55edf16a4526b7b6042c6f4027036fffc38e86fb7cd36d3e07ba",
+      "document_version_id": "a0fae1a14a070e158ace34fbd3b62504ad0734580e3d64012f5ef53d10dcef47",
+      "content_sha256": "ebe9083618434ce0ce81d12ff01eb90290c6148fe6eaf573dc72f8990284f22a",
+      "path": "pdf/Disclosure of Risk adjusted Return - Information Ratio (IR) for Mutual Fund Schemes..pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 6,
+      "updated_at": "2026-12-11T11:50:36.621364+00:00"
+    },
+    "4dfa71637ab796fd2e5cade87b948b675030d067c3e7a78b8095406243a87562": {
+      "source_id": "4dfa71637ab796fd2e5cade87b948b675030d067c3e7a78b8095406243a87562",
+      "document_id": "a40478902bd2e6740a4f06d3bf48a93f7db4cab1393cb4c9f44ca087752bf977",
+      "document_version_id": "6dae19f10f92ac9e477eaa14156cf612bb9240411a56a64f932f1a94dd16bcd2",
+      "content_sha256": "64a808ba45a688e9716a1cdaee8c7ba6cd46e39d5a8891b6a6a6a55cf85f4fcb",
+      "path": "pdf/Guidelines for Investment Advisers.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 35,
+      "updated_at": "2026-12-11T11:50:36.638357+00:00"
+    },
+    "9b053962e089c6bb908a07f4e2d553a87a8913a7c58f280df5720358834c6ab2": {
+      "source_id": "9b053962e089c6bb908a07f4e2d553a87a8913a7c58f280df5720358834c6ab2",
+      "document_id": "6b5196540fb4fcefc02bdda3d469c6293c598f67e8c7c2401fc36167470d8db6",
+      "document_version_id": "4df86865927527c895c3a9c210239b528897f3e4fd03f50006a53432adc9cfe3",
+      "content_sha256": "d692f92aae1b2cce45a54015ff78e75576c55d386d8c0c3bc72537da66f718a1",
+      "path": "pdf/May 2024.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 25,
+      "updated_at": "2026-12-11T11:50:36.653366+00:00"
+    },
+    "1ac07afb3cb0db00d52ecf2dfb80e8617beac73c8bef4c3ff6058b7546401bdd": {
+      "source_id": "1ac07afb3cb0db00d52ecf2dfb80e8617beac73c8bef4c3ff6058b7546401bdd",
+      "document_id": "926882e993520619c7b7ba48e2861ac5bfeac2cfdd31fb6aad7c923641880166",
+      "document_version_id": "4379665c9a7a7b2d6ab244fa231e430e7ed8cb2e8d0de57d41217bd03dceab00",
+      "content_sha256": "b9299765c9202d92ee5e3204ee0793ed09d3781dbe1a9e4edf0d2d0a4e304a92",
+      "path": "pdf/Safer participation of retail investors in Algorithmic trading.pdf",
+      "stage": "ACTIVATED",
+      "chunk_count": 15,
+      "updated_at": "2026-12-11T11:50:36.672409+00:00"
+    },
+    "1c9cb2e7d86750b8422be8e0da3b836bb913ef8afde158341e2ade77397755ce": {
+      "source_id": "1c9cb2e7d86750b8422be8e0da3b836bb913ef8afde158341e2ade77397755ce",
+      "document_id": "49456e51e25a79d25ee7228c5946f07f28c1dfc3032471d4bb4e8a22611ec024",
+      "document_version_id": "9cbc613c3a6d779e396a0a7dba49bf8989ad3a0e25bb9b3563a5ac5fb0dc4a0c",
+      "content_sha256": "8e84567849a3cedb1bf59cf8438c66f815fd1b2cfb86e25e282b862a096e1440",
+      "path": "pptx/Aditya_Birla_Sun_Life_AMC_Quarterly_Presentation.pptx",
+      "stage": "ACTIVATED",
+      "chunk_count": 3,
+      "updated_at": "2026-12-11T11:50:36.685930+00:00"
+    },
+    "01959380e00a34505e508dba87310a86c0f4eb0e0097346ab2f3480c8c77b2ad": {
+      "source_id": "01959380e00a34505e508dba87310a86c0f4eb0e0097346ab2f3480c8c77b2ad",
+      "document_id": "6fc770b01915630b9647ea2dc0ccc5d9c2672bb03da02c107ee1a17f972f1268",
+      "document_version_id": "9528c62f0f8fd5dedf8bf73c43b76f3f65e9ac7e293c077fc7f081f228ca435c",
+      "content_sha256": "c981961f5677aba24914e6a3d5942d1806255303205c6e13c7a509673ab65047",
+      "path": "pptx/HDFC_AMC_Investor_Presentation_Q2.pptx",
+      "stage": "ACTIVATED",
+      "chunk_count": 5,
+      "updated_at": "2026-12-11T11:50:36.702688+00:00"
+    },
+    "ddcb07b01f658bd12c86e5a30fa5e3ce851e630eff26461028ba8b574b6ba304": {
+      "source_id": "ddcb07b01f658bd12c86e5a30fa5e3ce851e630eff26461028ba8b574b6ba304",
+      "document_id": "e8a948231abfdadc923a5c2c8294fe5ee3e088c70ffdf0ce890203f9b1fe7e73",
+      "document_version_id": "e413334198b46abd83043a1400d6bdce16bd07e04d4c0e00382d1213e44451a6",
+      "content_sha256": "377515821423f1454087a04db14402e6770544697f54a513fc3a022f86cefa12",
+      "path": "pptx/Nippon_Life_India_AMC_Investor_Deck.pptx",
+      "stage": "ACTIVATED",
+      "chunk_count": 4,
+      "updated_at": "2026-12-11T11:50:36.718673+00:00"
+    },
+    "87a3f124a9fe3de4e4c903aa651a2dc6d4135172683acd5ca7bd060b00696f8b": {
+      "source_id": "87a3f124a9fe3de4e4c903aa651a2dc6d4135172683acd5ca7bd060b00696f8b",
+      "document_id": "45e2669da6512fc52f0040367204936cd17d99b3fb4e95fd2da0ca446a3ca147",
+      "document_version_id": "ec334be883653a68a6709eef44387b14c74bd9ceeac8e47ca0fb54b0406df365",
+      "content_sha256": "bea09cbd922f5f57e992514ac89f4e3d043d00197ba8e613f380b0ceabf963bc",
+      "path": "pptx/SEBI_Mutual_Funds_Regulatory_Architecture_Deck.pptx",
+      "stage": "ACTIVATED",
+      "chunk_count": 4,
+      "updated_at": "2026-12-11T11:50:36.734678+00:00"
+    },
+    "5e5e46edf28b37cdb00dda5ecfb5e915d243b07287c08ee778c948c8c168c706": {
+      "source_id": "5e5e46edf28b37cdb00dda5ecfb5e915d243b07287c08ee778c948c8c168c706",
+      "document_id": "edb729a94d98da09e2f5a8e57af4c839d1c0c23d972869417bb3fa2a6c45e2e9",
+      "document_version_id": "aecfc53b2af64af592a810d66288f0ba2f5d7e8d435735f6727b416f239db9d4",
+      "content_sha256": "4ab50f0254f3625a0af8079dc9c53549d0ef073278830ddb922a6838110fb6cc",
+      "path": "pptx/UTI_AMC_Shareholder_Presentation.pptx",
+      "stage": "ACTIVATED",
+      "chunk_count": 4,
+      "updated_at": "2026-12-11T11:50:36.752084+00:00"
+    },
+    "8b0756db362bc6141ecd56de04cd80c331a00cfb447216eb17b51e47b56b5cf7": {
+      "source_id": "8b0756db362bc6141ecd56de04cd80c331a00cfb447216eb17b51e47b56b5cf7",
+      "document_id": "8137e9b72d90ca29479db84ffe70100e76f29621d3cfa0df92134691a1829a37",
+      "document_version_id": "27914b5f78a8209882a4863857de4f93cd59531bdc2ad20c5d377db7a7d2f439",
+      "content_sha256": "72dce09fcc8bda34e6c2c49b72a257d3bf217a6e18ed84f47818181eb95e6799",
+      "path": "text/AMFI_Official_NAV_All_Mutual_Funds_Daily.txt",
+      "stage": "ACTIVATED",
+      "chunk_count": 1757,
+      "updated_at": "2026-12-11T11:50:36.768068+00:00"
+    },
+    "77ca46d61b03e13b6f35b80b6ec984c77a13487feece002f5d13ea1619f0f740": {
+      "source_id": "77ca46d61b03e13b6f35b80b6ec984c77a13487feece002f5d13ea1619f0f740",
+      "document_id": "8fc217dfa263be301b878f5c2f61fd70c31740904ffbf2cf36189695dc3264d7",
+      "document_version_id": "ae6e554424a95f1e3291c9b7fac5c7a2e6284dff812a5ab79cab54686a1cf91f",
+      "content_sha256": "451dbeb7e24c7e254aa3dcfc7bd6f91dc657bf95af216dd31e9b712623fb9737",
+      "path": "text/HDFC_AMC_Corporate_Profile_and_Financial_Performance.txt",
+      "stage": "ACTIVATED",
+      "chunk_count": 17,
+      "updated_at": "2026-12-11T11:50:36.783096+00:00"
+    },
+    "493511c41909593b6541c74dc854f7edff70e87c22c69126c0227d3a107a2adf": {
+      "source_id": "493511c41909593b6541c74dc854f7edff70e87c22c69126c0227d3a107a2adf",
+      "document_id": "010a4474b36bff3b6951eb8ecc3e37484638634a0cd6c1db981e3003824740f1",
+      "document_version_id": "5d4051c67fda626bdf3641b78f182eba16748c8acfd770c04e8918accd3d0557",
+      "content_sha256": "e9f48ae3d4cb1c7e3e7639ec4a1494cd497e7477fc6d6c2d2e05573629e81b9c",
+      "path": "text/Nippon_Life_India_AMC_Financial_and_Operational_Review.txt",
+      "stage": "ACTIVATED",
+      "chunk_count": 17,
+      "updated_at": "2026-12-11T11:50:36.794852+00:00"
+    },
+    "78b8eda936bee4796009ed6de173a5bef91b78c95960ddd13b07b9580f9f1c42": {
+      "source_id": "78b8eda936bee4796009ed6de173a5bef91b78c95960ddd13b07b9580f9f1c42",
+      "document_id": "75de88832961f1089dbee2ff4d9ef5d99aee4d90d30fc2e720b0140ea063def4",
+      "document_version_id": "50253220b3c25cb59470a2d6a9ea07a9ff282cc1c63600f7b5188b30e0201599",
+      "content_sha256": "fb788ac7ff98b02866265436c844c738e794b93af705b593f846c8d02224cbc7",
+      "path": "text/SEBI_Official_Categorization_and_Rationalization_Circular.txt",
+      "stage": "ACTIVATED",
+      "chunk_count": 6,
+      "updated_at": "2026-12-11T11:50:36.810079+00:00"
+    },
+    "a3583d1895072ade2537ba9b4652729bc77ce025775a07e71c1177d7dab18853": {
+      "source_id": "a3583d1895072ade2537ba9b4652729bc77ce025775a07e71c1177d7dab18853",
+      "document_id": "d5eb1a5dec8ddaaa3767e93da78154335eab603df10dfd8815e854eb11bffba5",
+      "document_version_id": "77f83abfb41e26c71854e771c633b107c4d311cbf140e3e0fa65e0763cb627a0",
+      "content_sha256": "06692544553e56021f1603d8c4a680a671e77712306d4cf09e3cb397d8df123f",
+      "path": "text/UTI_AMC_Corporate_Governance_and_AUM_Performance.txt",
+      "stage": "ACTIVATED",
+      "chunk_count": 16,
+      "updated_at": "2026-12-11T11:50:36.826357+00:00"
+    }
+  },
+  "7ee44b29786c7c72e3a8fb51328cc730b8245b673a1b45e46207e4c4f8a76c7b": {
+    "document_version_id": "7ee44b29786c7c72e3a8fb51328cc730b8245b673a1b45e46207e4c4f8a76c7b",
     "corpus_version": "v2_baseline_20260814",
     "history": [
       {
         "stage": "parsed",
-        "timestamp": "2026-10-13T05:39:20.862982",
+        "timestamp": "2026-12-11T12:37:58.423966",
         "error": null
       },
       {
         "stage": "chunked",
-        "timestamp": "2026-10-13T05:39:20.874900",
-        "error": null
-      },
-      {
-        "stage": "parsed",
-        "timestamp": "2026-10-13T05:53:28.936714",
-        "error": null
-      },
-      {
-        "stage": "chunked",
-        "timestamp": "2026-10-13T05:53:28.966375",
-        "error": null
-      },
-      {
-        "stage": "parsed",
-        "timestamp": "2026-10-13T06:21:39.374151",
-        "error": null
-      },
-      {
-        "stage": "chunked",
-        "timestamp": "2026-10-13T06:21:39.382556",
-        "error": null
-      },
-      {
-        "stage": "parsed",
-        "timestamp": "2026-10-22T10:53:09.067301",
-        "error": null
-      },
-      {
-        "stage": "chunked",
-        "timestamp": "2026-10-22T10:53:09.086102",
-        "error": null
-      },
-      {
-        "stage": "graph_written",
-        "timestamp": "2026-10-22T11:01:50.620330",
+        "timestamp": "2026-12-11T12:37:58.425772",
         "error": null
       },
       {
         "stage": "vector_written",
-        "timestamp": "2026-10-22T11:02:09.022867",
+        "timestamp": "2026-12-11T12:38:11.091499",
         "error": null
       },
       {
         "stage": "activated",
-        "timestamp": "2026-10-22T11:02:09.026148",
+        "timestamp": "2026-12-11T12:38:11.093498",
         "error": null
       }
     ],
     "current_stage": "activated",
-    "created_at": "2026-10-13T05:39:20.862982",
-    "updated_at": "2026-10-22T11:02:09.026148",
+    "created_at": "2026-12-11T12:37:58.423411",
+    "updated_at": "2026-12-11T12:38:11.093498",
     "metadata": {
-      "filename": "Adani_Portfolio_H1FY25_ESG.pdf",
-      "doc_id": "e208f67bbf33b093e9afcd7ada1e6620652d37c0b064c4f7791cbe031a5545b7",
-      "chunks_count": 38,
-      "indexed_chunks": 38
-    }
-  },
-  "6acc0a5246f1e0fae8c59dd46e9ca1a9f1033bea4a83e57017975eb263cb76b7": {
-    "document_version_id": "6acc0a5246f1e0fae8c59dd46e9ca1a9f1033bea4a83e57017975eb263cb76b7",
-    "corpus_version": "v2_baseline_20260814",
-    "history": [
-      {
-        "stage": "parsed",
-        "timestamp": "2026-10-13T06:00:38.131194",
-        "error": null
-      },
-      {
-        "stage": "chunked",
-        "timestamp": "2026-10-13T06:00:38.216788",
-        "error": null
-      },
-      {
-        "stage": "parsed",
-        "timestamp": "2026-10-22T11:02:39.678096",
-        "error": null
-      },
-      {
-        "stage": "chunked",
-        "timestamp": "2026-10-22T11:02:39.740983",
-        "error": null
-      }
-    ],
-    "current_stage": "chunked",
-    "created_at": "2026-10-13T06:00:38.131194",
-    "updated_at": "2026-10-22T11:02:39.740983",
-    "metadata": {
-      "filename": "AEL_Annual_Return_FY_2024.pdf",
-      "doc_id": "3842bd45ec13e1615ce69b263278f5220caf63fbc69c915e649ccb46cf885bbd",
-      "chunks_count": 196
-    }
-  },
-  "cfbbbf2417a16e4863fa1992f226284f5dd9558b8ed061e4146a7eed1a212d9f": {
-    "document_version_id": "cfbbbf2417a16e4863fa1992f226284f5dd9558b8ed061e4146a7eed1a212d9f",
-    "corpus_version": "v2_baseline_20260814",
-    "history": [
-      {
-        "stage": "parsed",
-        "timestamp": "2026-10-13T06:13:18.571317",
-        "error": null
-      },
-      {
-        "stage": "chunked",
-        "timestamp": "2026-10-13T06:13:19.078577",
-        "error": null
-      }
-    ],
-    "current_stage": "chunked",
-    "created_at": "2026-10-13T06:13:18.571317",
-    "updated_at": "2026-10-13T06:13:19.078577",
-    "metadata": {
-      "filename": "AEL_AR_FY24.pdf",
-      "doc_id": "68b9eb66a5cc72ffd93acc9defeb1db90fef5502df312418fee2f1a367621b3d",
-      "chunks_count": 14885
+      "filename": "e2e_test_circular_sebi_2026.txt",
+      "doc_id": "e5eea420bbfbc1aef94e8845eb55c8d6e77bc82381cc0d70e3e2af4abcf9724b",
+      "chunks_count": 2,
+      "indexed_chunks": 2
     }
   }
 }

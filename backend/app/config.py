@@ -47,14 +47,6 @@ class Settings(BaseSettings):
     groq_secret_id: str = ""
     groq_secret_json_key: str = "GROQ_API_KEY"
 
-    # --- Redis (AWS ElastiCache / Docker shared cache) ---
-    redis_host: str = "localhost"
-    redis_port: int = 6379
-    redis_db: int = 0
-    redis_password: Optional[str] = None
-    redis_ssl: bool = False
-    redis_url: Optional[str] = None
-
     # --- Groq LLM Configuration (API-key based) ---
     llm_provider: str = "groq"
     groq_api_key: str = ""

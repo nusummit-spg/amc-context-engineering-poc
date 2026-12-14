@@ -301,9 +301,13 @@ def setup_repair_logging(
         console_handler.setFormatter(DetailedConsoleFormatter())
     repair_logger.addHandler(console_handler)
 
-    # Determine log directory
+    # Determine log directory — prefer backend/logs when running inside monorepo root
     env_log_dir = os.getenv("REPAIR_LOG_DIR") or os.getenv("LOG_DIR")
-    target_dir_str = log_dir or env_log_dir or "logs"
+    if log_dir or env_log_dir:
+        target_dir_str = log_dir or env_log_dir
+    else:
+        backend_logs = os.path.join(os.getcwd(), "backend", "logs")
+        target_dir_str = backend_logs if os.path.isdir(os.path.join(os.getcwd(), "backend")) else "logs"
     base_dir_path = ensure_log_directory(target_dir_str)
     effective_dir = base_dir_path if base_dir_path.is_dir() else base_dir_path.parent
 

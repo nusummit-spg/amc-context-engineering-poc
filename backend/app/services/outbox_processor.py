@@ -180,18 +180,32 @@ class OutboxProcessor:
         if not proposal:
             raise ValueError(f"Proposal {proposal_id} not found")
 
-        # Create a Journal work record from this event
+        # Create a Journal work record reusing shared SQLAlchemy engine
         try:
             from amc_publication.journal import Journal
             from amc_publication.models import Base as PubBase
-            from sqlalchemy import create_engine
             from sqlalchemy.orm import sessionmaker
-            from app.core.database import DATABASE_URL
+            from app.core.database import engine as shared_engine
+            from app.vector.client import get_base_vector_store
 
-            engine = create_engine(DATABASE_URL, connect_args={"timeout": 10})
-            PubBase.metadata.create_all(engine)
-            sessions = sessionmaker(bind=engine, expire_on_commit=False)
+            PubBase.metadata.create_all(shared_engine)
+            sessions = sessionmaker(bind=shared_engine, expire_on_commit=False)
             journal = Journal(sessions)
+
+            snapshot = []
+            try:
+                vstore = get_base_vector_store()
+                snapshot = [
+                    {
+                        "fid": str(fid),
+                        "chunk_id": p.get("chunk_id"),
+                        "document_id": p.get("document_id"),
+                    }
+                    for fid, p in (getattr(vstore, "_payloads", {}) or {}).items()
+                    if isinstance(p, dict)
+                ]
+            except Exception as snap_exc:
+                logger.debug("Vector snapshot lookup notice: %s", snap_exc)
 
             tenant = payload.get("tenant", "default")
             work_id = journal.submit(
@@ -203,11 +217,10 @@ class OutboxProcessor:
                     "entity": payload.get("entity_id", ""),
                     "attribute": payload.get("attribute", ""),
                     "corrected_value": str(proposal.corrected_value) if proposal.corrected_value else "",
-                    "full_vector_snapshot": [],
+                    "full_vector_snapshot": snapshot,
                 },
             )
-            engine.dispose()
-            logger.info("PUB03: Bridged outbox event to Journal work %s", work_id)
+            logger.info("PUB03: Bridged outbox event to Journal work %s (snapshot_len=%d)", work_id, len(snapshot))
         except Exception as exc:
             logger.error("PUB03: Failed to bridge outbox event to Journal: %s", exc)
             raise

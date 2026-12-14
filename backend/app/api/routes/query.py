@@ -257,7 +257,7 @@ def _contextgraph_response(
         "used_comparison_mode": result.get("used_comparison_mode", False),
         "input_tokens": result.get("input_tokens", 0),
         "output_tokens": result.get("output_tokens", 0),
-        "telemetry_breakdown": telemetry_breakdown,
+        "telemetry_breakdown": telemetry_dict,
         "provenance": provenance_list,
         "pending_feedback_notice": pending_notice.model_dump() if pending_notice else None,
     }

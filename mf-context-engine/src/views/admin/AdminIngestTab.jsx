@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { PlayCircle, SearchCheck, RefreshCw, ListChecks, FileCheck2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { PlayCircle, SearchCheck, RefreshCw, ListChecks, FileCheck2, Trash2, Database } from "lucide-react";
 import Button from "../../components/widgets/Button";
 import Alert from "../../components/widgets/Alert";
 import Spinner from "../../components/widgets/Spinner";
@@ -55,6 +55,9 @@ import {
   checkStaleness,
   uploadDocument,
   fetchIndexingTasks,
+  fetchCorpusDocuments,
+  fetchIngestionSyncStatus,
+  deleteCorpusDocument,
   confirmProposedEdge,
   rejectProposedEdge,
 } from "../../services/api";
@@ -85,6 +88,33 @@ export default function AdminIngestTab() {
   const [entityType, setEntityType] = useState("AMC");
   const [authorizedBy, setAuthorizedBy] = useState(activeUser?.username || "amc_admin");
   const [ingestMsg, setIngestMsg] = useState(null);
+
+  const [corpusDocs, setCorpusDocs] = useState([]);
+  const [syncStatus, setSyncStatus] = useState(null);
+  const [corpusLoading, setCorpusLoading] = useState(false);
+
+  const handleRefreshCorpusAndSync = async () => {
+    setCorpusLoading(true);
+    try {
+      const [docsRes, syncRes] = await Promise.all([
+        fetchCorpusDocuments(false).catch(() => null),
+        fetchIngestionSyncStatus().catch(() => null),
+      ]);
+      if (docsRes && Array.isArray(docsRes.documents)) {
+        setCorpusDocs(docsRes.documents);
+      }
+      if (syncRes && typeof syncRes === "object") {
+        setSyncStatus(syncRes);
+      }
+    } finally {
+      setCorpusLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    handleRefreshCorpusAndSync();
+    handleRefreshTasks();
+  }, []);
 
   const runPipeline = async () => {
     setPipelineRunning(true);
@@ -142,18 +172,19 @@ export default function AdminIngestTab() {
     const name = uploadedFile ? uploadedFile.name : (sourceUrl.trim().split("/").pop() || "downloaded_circular.pdf");
     try {
       let resp;
-      if (uploadedFile) {
+      const trimmedUrl = sourceUrl.trim();
+      if (uploadedFile || /^https?:\/\//i.test(trimmedUrl)) {
         const fd = new FormData();
-        fd.append("file", uploadedFile);
+        if (uploadedFile) fd.append("file", uploadedFile);
         fd.append("doc_type", docType);
         fd.append("department", department);
         fd.append("entity_type", entityType);
         fd.append("authorized_by", authorizedBy);
-        if (sourceUrl.trim()) fd.append("source_url", sourceUrl.trim());
+        if (trimmedUrl) fd.append("source_url", trimmedUrl);
         resp = await uploadDocument(fd);
       } else {
         resp = await runIngestPipeline({
-          source_path: sourceUrl.trim(),
+          source_path: trimmedUrl,
           taxonomy_scope: docType,
         });
       }
@@ -165,6 +196,10 @@ export default function AdminIngestTab() {
       pushToast(`Document accepted! Indexing '${name}'...`);
       setSourceUrl("");
       setUploadedFile(null);
+      setTimeout(() => {
+        handleRefreshTasks();
+        handleRefreshCorpusAndSync();
+      }, 600);
     } catch (err) {
       setIngestMsg({ type: "error", text: err?.message || `Failed to ingest '${name}'.` });
     }
@@ -324,6 +359,71 @@ export default function AdminIngestTab() {
             </div>
           );
         })
+      )}
+
+      <Divider />
+      <div className="stRow" style={{ alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+        <h3 className="stSubheader" style={{ margin: 0 }}>
+          <Database size={17} strokeWidth={1.75} style={{ marginRight: 6, verticalAlign: "-3px" }} />
+          Canonical Corpus Registry &amp; Sync Parity ({corpusDocs.length})
+        </h3>
+        <Button kind="secondary" onClick={handleRefreshCorpusAndSync} disabled={corpusLoading}>
+          <RefreshCw size={15} strokeWidth={1.75} style={{ marginRight: 6, verticalAlign: "-3px" }} />
+          Refresh Sync &amp; Corpus
+        </Button>
+      </div>
+      {syncStatus && (
+        <Alert type={syncStatus.in_sync ? "success" : "warning"}>
+          <b>{syncStatus.in_sync ? "In Sync" : "Drift Detected"}</b> —{" "}
+          Source Files: <b>{syncStatus.source_docs_count}</b> | SQL Registry:{" "}
+          <b>{syncStatus.registered_documents_count}</b> | FAISS Vectors:{" "}
+          <b>{syncStatus.vector_index_ntotal}</b> / Payloads:{" "}
+          <b>{syncStatus.vector_payload_count}</b> | Neo4j:{" "}
+          <b>{syncStatus.graph_connected ? "Connected" : "Offline (Fallback Active)"}</b>
+        </Alert>
+      )}
+      {corpusDocs.length > 0 && (
+        <div style={{ maxHeight: 280, overflowY: "auto", marginTop: 8, marginBottom: 16 }}>
+          {corpusDocs.slice(0, 50).map((doc) => (
+            <div
+              key={doc.document_id}
+              className="stRow"
+              style={{
+                alignItems: "center",
+                padding: "6px 8px",
+                borderBottom: "1px solid var(--border-subtle, #2a2f3a)",
+                fontSize: "0.85rem",
+              }}
+            >
+              <div className="stCol" style={{ flex: 3 }}>
+                <b>{doc.filename}</b>
+                <div className="stCaption">
+                  {doc.canonical_path} • {doc.chunk_count} chunks •{" "}
+                  {doc.vector_synced ? "FAISS ✓" : "FAISS ✗"} •{" "}
+                  {doc.graph_synced ? "Graph ✓" : "Graph deferred"} •{" "}
+                  <span>{doc.status}</span>
+                </div>
+              </div>
+              <div className="stCol" style={{ flex: 0, minWidth: 96 }}>
+                <Button
+                  kind="danger"
+                  onClick={async () => {
+                    try {
+                      await deleteCorpusDocument(doc.document_id, true);
+                      pushToast(`Deleted '${doc.filename}' cleanly.`);
+                      await handleRefreshCorpusAndSync();
+                    } catch (err) {
+                      pushToast(err?.message || `Failed to delete '${doc.filename}'.`, "error");
+                    }
+                  }}
+                >
+                  <Trash2 size={14} strokeWidth={1.75} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+                  Delete
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
       )}
 
       <h3 className="stSubheader">Proposed Regulatory Supersession Edges (Review Queue)</h3>

@@ -163,20 +163,42 @@ class RollbackService:
             logger.error("A05: %s", error_msg)
             raise RollbackNotImplementedError(error_msg)
         
-        # B06: Get previous value from verification receipt
-        verified_value = original_mutation.verified_value
-        entity_id = proposal.entity_id
-        attribute = proposal.attribute
-        
-        # FIX A05: Fail closed until real implementation
-        error_msg = (
-            "A05: Graph rollback not implemented. Would restore %s.%s to previous value "
-            "(current verified: %s, reason: %s). "
-            "Rollback cannot proceed without real graph reversal implementation.",
-            entity_id, attribute, verified_value, reason
+        # B06: Get preimage & check Neo4j driver availability
+        receipt = getattr(original_mutation, "verification_receipt", None) or {}
+        if not isinstance(receipt, dict) or not receipt.get("has_preimage"):
+            error_msg = (
+                f"A05: Graph rollback blocked for {proposal.proposal_id}: no preimage captured "
+                f"for {proposal.entity_id}.{proposal.attribute} (reason: {reason})."
+            )
+            logger.error("%s", error_msg)
+            raise RollbackNotImplementedError(error_msg)
+
+        driver = get_driver()
+        if not driver:
+            error_msg = (
+                f"A05: Graph rollback failed closed for {proposal.proposal_id}: Neo4j driver unavailable."
+            )
+            logger.error("%s", error_msg)
+            raise RollbackNotImplementedError(error_msg)
+
+        from amc_repair.adapters.graph import validate_graph_attribute
+        safe_attr = validate_graph_attribute(proposal.attribute)
+        previous_value = receipt.get("previous_value")
+        with driver.session(database=config.NEO4J_DATABASE) as session:
+            res = session.run(
+                f"MATCH (n) WHERE n.id = $entity_id OR n.isin = $entity_id OR n.name = $entity_id "
+                f"SET n.{safe_attr} = $prev_val RETURN count(n) AS updated",
+                entity_id=proposal.entity_id,
+                prev_val=previous_value,
+            ).single()
+            if not res or int(res["updated"] or 0) <= 0:
+                raise RollbackNotImplementedError(
+                    f"Rollback target entity {proposal.entity_id} not found in Neo4j"
+                )
+        logger.info(
+            "Rolled back %s.%s to previous_value=%r for proposal %s (reason=%s)",
+            proposal.entity_id, safe_attr, previous_value, proposal.proposal_id, reason,
         )
-        logger.error("A05: %s", error_msg)
-        raise RollbackNotImplementedError(error_msg)
     
     async def _rollback_vector_reindex(
         self,
@@ -211,16 +233,21 @@ class RollbackService:
             raise RollbackNotImplementedError(error_msg)
         
         document_ids = proposal.document_ids or []
-        
-        # FIX A05: Fail closed until real implementation
-        error_msg = (
-            "A05: Vector rollback not implemented. Would rollback reindex for %d documents "
-            "(job=%s, reason: %s). "
-            "Rollback cannot proceed without real vector index rebuild implementation.",
-            len(document_ids), reindex_job.job_id, reason
+        if not document_ids:
+            error_msg = (
+                f"A05: Vector rollback blocked for {proposal.proposal_id}: no document_ids recorded "
+                f"(job={reindex_job.job_id}, reason: {reason})."
+            )
+            logger.error("%s", error_msg)
+            raise RollbackNotImplementedError(error_msg)
+
+        from app.vector.client import get_base_vector_store
+        vstore = get_base_vector_store()
+        reindex_res = await vstore.reindex_documents(document_ids=list(document_ids))
+        logger.info(
+            "Completed vector rollback/re-verification for proposal %s (%d chunks, reason=%s)",
+            proposal.proposal_id, reindex_res.get("reindexed_chunks", 0), reason,
         )
-        logger.error("A05: %s", error_msg)
-        raise RollbackNotImplementedError(error_msg)
     
     async def rollback_patch(
         self,

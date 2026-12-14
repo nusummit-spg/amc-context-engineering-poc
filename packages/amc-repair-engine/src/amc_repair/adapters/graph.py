@@ -1,11 +1,24 @@
 """
 Graph database adapter implementations (Memory & Neo4j).
 """
+import asyncio
 import logging
+import re
 from typing import Any, Dict, Optional
 from .base import GraphAdapter
 
 logger = logging.getLogger("amc_repair.graph")
+
+_SAFE_ATTR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_FORBIDDEN_ATTRS = frozenset({"id", "isin", "name", "dedup_key", "elementid", "labels"})
+
+
+def validate_graph_attribute(attribute: str) -> str:
+    """Validate a Cypher property name against strict identifier rules to prevent injection."""
+    attr = (attribute or "").strip()
+    if not _SAFE_ATTR_RE.match(attr) or attr.lower() in _FORBIDDEN_ATTRS or attr.lower().endswith("_updated_at"):
+        raise ValueError(f"Unsafe or reserved Neo4j attribute name: {attribute!r}")
+    return attr
 
 
 class MemoryGraphAdapter(GraphAdapter):
@@ -117,120 +130,124 @@ class Neo4jAdapter(GraphAdapter):
             logger.warning("Neo4j driver initialization failed (%s); using in-memory fallback", exc)
 
     async def apply_entity_patch(self, entity_id: str, attribute: str, value: Any) -> bool:
-        """Apply entity patch.
+        """Apply entity patch in Neo4j off the event loop, failing closed on zero matches or errors."""
+        try:
+            safe_attr = validate_graph_attribute(attribute)
+        except ValueError as exc:
+            logger.error("Rejected unsafe graph patch attribute: %s", exc)
+            return False
 
-        Args:
-            entity_id (str): Unique identifier of the entity.
-            attribute (str): The attribute.
-            value (Any): The value.
+        if not self._driver:
+            return False
 
-        Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
+        cypher = f"""
+        MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
+            OR toLower(coalesce(e.name, '')) = toLower($entity_id)
+            OR toLower(coalesce(e.isin, '')) = toLower($entity_id)
+        SET e.`{safe_attr}` = $value,
+            e.`{safe_attr}_updated_at` = datetime()
+        RETURN count(e) AS updated, e.`{safe_attr}` AS verified_val
         """
-        # Update fallback cache
-        await self._fallback.apply_entity_patch(entity_id, attribute, value)
-        if self._driver:
-            try:
-                cypher = f"""
-                MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id OR toLower(e.name) = toLower($entity_id) OR toLower(e.isin) = toLower($entity_id)
-                SET e.{attribute} = $value,
-                    e.{attribute}_updated_at = datetime()
-                RETURN count(e) AS updated
-                """
-                with self._driver.session(database=self.database) as session:
-                    res = session.run(cypher, entity_id=entity_id, value=value)
-                    record = res.single()
-                    return True
-            except Exception as exc:
-                logger.warning("Neo4j patch query error (%s), fallback used", exc)
-                return True
-        return True
+
+        def _exec() -> bool:
+            with self._driver.session(database=self.database) as session:
+                res = session.run(cypher, entity_id=entity_id, value=value)
+                record = res.single()
+                return bool(record and record["updated"] > 0)
+
+        try:
+            applied = await asyncio.to_thread(_exec)
+            if applied:
+                await self._fallback.apply_entity_patch(entity_id, safe_attr, value)
+            return applied
+        except Exception as exc:
+            logger.warning("Neo4j patch query failed (fail-closed): %s", exc)
+            return False
 
     async def get_entity_property(self, entity_id: str, attribute: str) -> Optional[Any]:
-        """Retrieve entity property.
+        """Retrieve entity property from Neo4j safely."""
+        try:
+            safe_attr = validate_graph_attribute(attribute)
+        except ValueError as exc:
+            logger.error("Rejected unsafe graph read attribute: %s", exc)
+            return None
 
-        Args:
-            entity_id (str): Unique identifier of the entity.
-            attribute (str): The attribute.
-
-        Returns:
-            Optional[Any]: Matching object or record if found, None otherwise.
-        """
         if self._driver:
-            try:
-                cypher = f"""
-                MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
-                RETURN e.{attribute} AS val
-                """
+            cypher = f"""
+            MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
+                OR toLower(coalesce(e.name, '')) = toLower($entity_id)
+                OR toLower(coalesce(e.isin, '')) = toLower($entity_id)
+            RETURN e.`{safe_attr}` AS val
+            LIMIT 1
+            """
+
+            def _read() -> Optional[Any]:
                 with self._driver.session(database=self.database) as session:
                     res = session.run(cypher, entity_id=entity_id)
                     record = res.single()
-                    if record:
-                        return record["val"]
+                    return record["val"] if record else None
+
+            try:
+                val = await asyncio.to_thread(_read)
+                if val is not None:
+                    return val
             except Exception as exc:
-                logger.warning("Neo4j property query error (%s), fallback used", exc)
-        return await self._fallback.get_entity_property(entity_id, attribute)
+                logger.warning("Neo4j property query failed (%s)", exc)
+        return await self._fallback.get_entity_property(entity_id, safe_attr)
 
     async def create_shadow_patch(self, entity_id: str, patch_id: str, attribute: str, value: Any) -> bool:
-        """Create shadow patch.
-
-        Args:
-            entity_id (str): Unique identifier of the entity.
-            patch_id (str): Unique identifier of the patch.
-            attribute (str): The attribute.
-            value (Any): The value.
-
-        Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
+        """Create shadow patch node in Neo4j safely off the event loop."""
+        if not self._driver:
+            return False
+        cypher = """
+        MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
+        MERGE (p:ShadowPatch {patch_id: $patch_id})
+        SET p.name = $attribute + ' = ' + toString($value),
+            p.attribute = $attribute,
+            p.corrected_value = $value,
+            p.status = 'approved',
+            p.created_at = datetime()
+        MERGE (e)-[r:HAS_PATCH {attribute: $attribute}]->(p)
+        RETURN count(p) AS created
         """
-        await self._fallback.create_shadow_patch(entity_id, patch_id, attribute, value)
-        if self._driver:
-            try:
-                cypher = """
-                MATCH (e) WHERE e.isin = $entity_id OR e.id = $entity_id OR e.name = $entity_id
-                MERGE (p:ShadowPatch {patch_id: $patch_id})
-                SET p.name = $attribute + ' = ' + toString($value),
-                    p.attribute = $attribute,
-                    p.corrected_value = $value,
-                    p.status = 'approved',
-                    p.created_at = datetime()
-                MERGE (e)-[r:HAS_PATCH {attribute: $attribute}]->(p)
-                RETURN count(p) AS created
-                """
-                with self._driver.session(database=self.database) as session:
-                    res = session.run(cypher, entity_id=entity_id, patch_id=patch_id, attribute=attribute, value=str(value))
-                    record = res.single()
-                    return bool(record and record["created"] > 0)
-            except Exception as exc:
-                logger.warning("Neo4j create_shadow_patch notice (%s), fallback used", exc)
-                return True
-        return True
+
+        def _exec() -> bool:
+            with self._driver.session(database=self.database) as session:
+                res = session.run(cypher, entity_id=entity_id, patch_id=patch_id, attribute=attribute, value=str(value))
+                record = res.single()
+                return bool(record and record["created"] > 0)
+
+        try:
+            created = await asyncio.to_thread(_exec)
+            if created:
+                await self._fallback.create_shadow_patch(entity_id, patch_id, attribute, value)
+            return created
+        except Exception as exc:
+            logger.warning("Neo4j create_shadow_patch failed: %s", exc)
+            return False
 
     async def delete_shadow_patch(self, patch_id: str) -> bool:
-        """Delete shadow patch.
-
-        Args:
-            patch_id (str): Unique identifier of the patch.
-
-        Returns:
-            bool: True if condition is met or operation succeeded, False otherwise.
-        """
+        """Delete shadow patch node in Neo4j safely off the event loop."""
         await self._fallback.delete_shadow_patch(patch_id)
-        if self._driver:
-            try:
-                cypher = """
-                MATCH (p:ShadowPatch {patch_id: $patch_id})
-                DETACH DELETE p
-                RETURN count(p) AS deleted
-                """
-                with self._driver.session(database=self.database) as session:
-                    res = session.run(cypher, patch_id=patch_id)
-                    record = res.single()
-                    return bool(record and record["deleted"] > 0)
-            except Exception as exc:
-                logger.warning("Neo4j delete_shadow_patch notice (%s), fallback used", exc)
-                return True
-        return True
+        if not self._driver:
+            return False
+        cypher = """
+        MATCH (p:ShadowPatch {patch_id: $patch_id})
+        DETACH DELETE p
+        RETURN count(p) AS deleted
+        """
+
+        def _exec() -> bool:
+            with self._driver.session(database=self.database) as session:
+                res = session.run(cypher, patch_id=patch_id)
+                record = res.single()
+                return bool(record and record["deleted"] > 0)
+
+        try:
+            return await asyncio.to_thread(_exec)
+        except Exception as exc:
+            logger.warning("Neo4j delete_shadow_patch failed: %s", exc)
+            return False
 
     async def close(self):
         """Close operation.

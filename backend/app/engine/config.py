@@ -159,7 +159,7 @@ TIER3_LLM_SEVERITY_THRESHOLD = os.environ.get("TIER3_LLM_SEVERITY_THRESHOLD", "H
 CSV_MAX_PAGES = int(os.environ.get("CSV_MAX_PAGES", "50"))
 
 # ── MISC ──────────────────────────────────────────────────────────────
-SUPPORTED_EXTS = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".pptx", ".txt"}
+SUPPORTED_EXTS = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".pptx", ".txt", ".md", ".json", ".eml", ".html", ".htm"}
 VERBOSE = True
 
 
@@ -182,7 +182,7 @@ except Exception:
 
 # Taxonomy/retrieval configuration
 RETRIEVAL_ACTIVE_ONLY = os.environ.get("RETRIEVAL_ACTIVE_ONLY", "true").lower() == "true"
-CACHE_GRAPH_MODE = os.environ.get("CACHE_GRAPH_MODE", "memory").lower()  # memory|redis|none
+CACHE_GRAPH_MODE = os.environ.get("CACHE_GRAPH_MODE", "memory").lower()  # memory|none
 
 # RSS/SEBI polling rates (requests per minute)
 SEBI_POLL_INTERVAL_MINUTES = int(os.environ.get("SEBI_POLL_INTERVAL_MINUTES", "5"))

@@ -218,7 +218,7 @@ class FeedbackOutcomeService:
             
             # Check if there's a valid receipt for this intent
             # This is a simplified check - in production, query the database
-            has_receipt = graph_svc._get_staged_count() > 0 or vector_svc._get_staged_count() > 0
+            has_receipt = graph_svc.get_staged_count() > 0 or vector_svc.get_staged_count() > 0
             
             return has_receipt
         except Exception as e:
@@ -245,7 +245,7 @@ class FeedbackOutcomeService:
             
             # Check if there's a verified receipt
             # In production, this would query: SELECT * FROM verification_receipts WHERE id = ?
-            has_receipt = graph_svc._get_staged_count() > 0
+            has_receipt = graph_svc.get_staged_count() > 0
             
             return has_receipt
         except Exception as e:

@@ -13,6 +13,7 @@ The staging service enables:
 """
 
 import asyncio
+import numpy as np
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timezone
 import logging
@@ -277,7 +278,7 @@ class VectorStagingService:
                 
                 # Remove from FAISS index
                 if self.vector_store._index is not None:
-                    await asyncio.to_thread(self.vector_store._index.remove_ids, fid)
+                    await asyncio.to_thread(self.vector_store._index.remove_ids, np.array([fid], dtype="int64"))
                 
                 # Persist
                 await asyncio.to_thread(self.vector_store._persist)

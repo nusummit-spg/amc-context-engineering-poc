@@ -26,7 +26,7 @@ from app.graph.correction_patch_layer import CorrectionPatchLayer, CorrectionPat
 @pytest.fixture
 def patch_layer():
     """Isolated in-memory patch layer instance for testing."""
-    return CorrectionPatchLayer(redis_client=None, ttl_days=7)
+    return CorrectionPatchLayer(ttl_days=7)
 
 
 def test_add_and_get_unapproved_patch(patch_layer):

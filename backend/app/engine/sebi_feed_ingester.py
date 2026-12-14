@@ -163,41 +163,55 @@ class SEBIFeedIngester:
             logger.warning(f"[sebi] RSS parsing warnings: {feed.bozo_exception}")
         
         for entry in feed.entries[:20]:  # Limit to recent 20
-            entry_hash = hashlib.sha256(
-                f"{entry.title}{entry.published}".encode()
-            ).hexdigest()
-            
+            title = getattr(entry, "title", "") or "SEBI Circular"
+            published = getattr(entry, "published", "") or ""
+            link = getattr(entry, "link", "") or ""
+            entry_hash = hashlib.sha256(f"{title}{published}{link}".encode()).hexdigest()
+
             # Skip if we've already processed this entry
             if entry_hash in self._known_hashes:
                 continue
-            
-            logger.info(f"[sebi] New entry: {entry.title}")
+
+            logger.info(f"[sebi] New entry: {title}")
             report["new_entries"].append({
-                "title": entry.title,
-                "published": entry.published,
-                "link": entry.link,
+                "title": title,
+                "published": published,
+                "link": link,
             })
-            self._save_entry_hash(entry_hash)
-            
+
             # Detect supersession from title
-            supersession = self.detect_supersession_from_title(entry.title)
+            supersession = self.detect_supersession_from_title(title)
             if supersession:
                 logger.info(f"[sebi] Supersession detected: {supersession}")
                 report["supersessions_detected"].append(supersession)
-            
-            # Download PDF
-            if entry.link:
+
+            # Download PDF and record hash ONLY after download/ingest succeeds
+            if link:
                 try:
                     self.download_rate_limiter.acquire(blocking=True)
-                    pdf_path = self.download_circular_pdf(entry.link)
+                    pdf_path = self.download_circular_pdf(link)
                     if pdf_path:
+                        self._save_entry_hash(entry_hash)
                         report["downloaded_count"] += 1
                 except Exception as e:
-                    logger.error(f"[sebi] Failed to download {entry.link}: {e}")
+                    logger.error(f"[sebi] Failed to download {link}: {e}")
                     report["errors"].append(str(e))
-        
+            else:
+                self._save_entry_hash(entry_hash)
+
+        self._append_poll_log(report)
         logger.info(f"[sebi] Poll complete: {report['downloaded_count']} new PDFs")
         return report
+
+    def _append_poll_log(self, report: Dict[str, Any]) -> None:
+        """Append poll summary entry to sebi_poll_log.jsonl."""
+        import json
+        try:
+            _SEBI_POLL_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with open(_SEBI_POLL_LOG, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(report, default=str) + "\n")
+        except Exception as exc:
+            logger.debug("Could not write SEBI poll log: %s", exc)
     
     def detect_supersession_from_title(self, title: str) -> Optional[Dict[str, str]]:
         """Parse title for supersession keywords.
@@ -232,66 +246,140 @@ class SEBIFeedIngester:
         
         return None
     
+    @staticmethod
+    def _extract_pdf_link_from_html(base_url: str, html_text: str) -> Optional[str]:
+        """Extract first linked PDF URL from a SEBI circular HTML page."""
+        from urllib.parse import parse_qs, urljoin, urlparse
+        for pat in (
+            r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+            r'(?:src|data)=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+        ):
+            m = re.search(pat, html_text, re.IGNORECASE)
+            if m:
+                resolved = urljoin(base_url, m.group(1))
+                qs = parse_qs(urlparse(resolved).query)
+                file_params = qs.get("file") or []
+                if file_params and file_params[0].lower().endswith(".pdf"):
+                    return urljoin(resolved, file_params[0])
+                return resolved
+        return None
+
+    @staticmethod
+    def _extract_readable_text_from_html(html_text: str) -> str:
+        """Fallback readable text extractor when a circular page has no linked PDF."""
+        from html.parser import HTMLParser
+
+        class _TextExtractor(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.parts: list[str] = []
+                self._skip = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+                if tag.lower() in ("script", "style", "noscript"):
+                    self._skip = True
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() in ("script", "style", "noscript"):
+                    self._skip = False
+
+            def handle_data(self, data: str) -> None:
+                if not self._skip and data and data.strip():
+                    self.parts.append(data.strip())
+
+        parser = _TextExtractor()
+        parser.feed(html_text)
+        return "\n".join(parser.parts)
+
     def download_circular_pdf(self, url: str, dest_dir: Path = None) -> Optional[Path]:
         """
-        Download a circular PDF from the given URL.
-        
+        Download a circular PDF (or extract linked PDF / text fallback) into canonical source_docs/.
+
         Args:
             url: direct PDF URL or HTML page containing PDF link
-            dest_dir: directory to save PDF (default: logs/sebi_temp)
-            
+            dest_dir: directory override (defaults to canonical backend/data/source_docs/pdf)
+
         Returns:
-            Path to saved PDF, or None if failed
+            Path to saved file in canonical source_docs, or None if failed
         """
-        dest_dir = dest_dir or (config.LOG_DIR / "sebi_temp")
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        
+        from urllib.parse import urlparse
+        from app.services.document_registry import canonical_source_root, sanitize_filename
+
+        pdf_dest_dir = dest_dir or (canonical_source_root() / "pdf")
+        text_dest_dir = dest_dir or (canonical_source_root() / "text")
+        pdf_dest_dir.mkdir(parents=True, exist_ok=True)
+        text_dest_dir.mkdir(parents=True, exist_ok=True)
+
         try:
             logger.info(f"[sebi] Downloading: {url}")
             resp = self.session.get(url, timeout=30, allow_redirects=True)
             resp.raise_for_status()
-            
-            # Extract filename from URL or Content-Disposition
-            filename = url.split("/")[-1]
+            effective_url = getattr(resp, "url", url) or url
+            content_bytes = resp.content
+            content_type = (resp.headers.get("content-type") or "").lower()
+
+            # Follow linked PDF if response is HTML landing page
+            if ("html" in content_type or not content_bytes.lstrip().startswith(b"%PDF")):
+                html_text = content_bytes.decode("utf-8", errors="ignore")
+                linked_pdf = self._extract_pdf_link_from_html(effective_url, html_text)
+                if linked_pdf:
+                    logger.info(f"[sebi] Following linked PDF {linked_pdf}")
+                    pdf_resp = self.session.get(linked_pdf, timeout=30, allow_redirects=True)
+                    pdf_resp.raise_for_status()
+                    content_bytes = pdf_resp.content
+                    effective_url = getattr(pdf_resp, "url", linked_pdf) or linked_pdf
+                    content_type = (pdf_resp.headers.get("content-type") or "").lower()
+                    resp = pdf_resp
+
+            # Extract filename from Content-Disposition or URL
+            parsed_path = urlparse(effective_url).path
+            filename = Path(parsed_path).name or "sebi_circular"
             if "content-disposition" in resp.headers:
-                import re as _re
-                m = _re.search(
-                    r'filename="(.+?)"',
-                    resp.headers["content-disposition"]
+                m = re.search(
+                    r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?',
+                    resp.headers["content-disposition"],
+                    re.IGNORECASE,
                 )
                 if m:
-                    filename = m.group(1)
-            
-            # Ensure .pdf extension
-            if not filename.lower().endswith(".pdf"):
-                filename = filename.split("?")[0]  # Strip query params
-                if not filename.endswith(".pdf"):
-                    filename = filename + ".pdf"
-            
-            pdf_path = dest_dir / filename
-            pdf_path.write_bytes(resp.content)
-            
-            logger.info(f"[sebi] Downloaded: {pdf_path}")
-            
-            # Ingest through gateway
+                    filename = m.group(1).strip()
+
+            is_pdf = content_bytes.lstrip().startswith(b"%PDF")
+            if is_pdf:
+                filename = sanitize_filename(filename.split("?")[0])
+                if not filename.lower().endswith(".pdf"):
+                    filename = f"{Path(filename).stem}.pdf"
+                saved_path = pdf_dest_dir / filename
+                saved_path.write_bytes(content_bytes)
+            else:
+                extracted_text = self._extract_readable_text_from_html(
+                    content_bytes.decode("utf-8", errors="ignore")
+                )
+                if not extracted_text.strip():
+                    logger.warning(f"[sebi] Downloaded response from {effective_url} is neither PDF nor readable text")
+                    return None
+                filename = sanitize_filename(Path(filename.split("?")[0]).stem or "web_document") + ".txt"
+                saved_path = text_dest_dir / filename
+                saved_path.write_text(extracted_text, encoding="utf-8")
+
+            logger.info(f"[sebi] Saved canonical document: {saved_path}")
+
+            # Record provenance via gateway AND enqueue for vector/graph indexing if queue active
             req = IngestRequest(
-                file_path=pdf_path,
+                file_path=saved_path,
                 source_channel=IngestionChannel.SEBI_RSS,
                 namespace=IngestNamespace.SEBI_CIRCULAR,
                 source_url=url,
                 ingested_by="sebi_ingester",
-                metadata={"sebi_pdf": True}
+                metadata={"sebi_pdf": is_pdf, "canonical_dir": str(saved_path.parent)},
             )
             result = process_ingest(req)
-            
             if result.success:
-                logger.info(f"[sebi] Ingested PDF: {filename}")
-                return pdf_path
+                logger.info(f"[sebi] Gateway registered: {saved_path.name}")
             else:
-                logger.info(f"[sebi] PDF ingest rejected: {result.reason}")
-                # Return path even if rejected (may be duplicate)
-                return pdf_path
-        
+                logger.info(f"[sebi] Gateway note for {saved_path.name}: {result.reason}")
+
+            return saved_path
+
         except Exception as e:
             logger.error(f"[sebi] Download failed: {e}")
             return None

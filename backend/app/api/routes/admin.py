@@ -21,6 +21,7 @@ Security Requirements (Wave 1.1 P0 - SEC-01, SEC-02, SEC-03):
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -32,6 +33,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from pydantic import BaseModel, Field, EmailStr
 
 from app.api.deps import CurrentUser, get_auth_service
+from app.config import get_settings
 from app.auth.service import AuthService
 from app.core.database import SessionLocal
 from app.models.auth import UserPublic
@@ -426,24 +428,80 @@ async def trigger_ingestion(
     request: IngestionTriggerRequest,
     current_user: CurrentUser,
 ) -> dict:
-    """Trigger ingestion job. Requires admin or compliance_officer role."""
+    """Trigger real canonical ingestion pipeline across source_docs and/or feeds."""
     user_role = _normalize_role(current_user.role)
     if user_role not in ["admin", "compliance_officer"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Ingestion requires admin or compliance_officer role"
         )
-    
-    logger.info(
-        "Ingestion triggered: source=%s, taxonomy=%s, force_reindex=%s, triggered_by=%s",
-        request.source_path, request.taxonomy_scope, request.force_reindex, current_user.username
+
+    from app.services.document_registry import (
+        canonical_source_root,
+        iter_canonical_source_files,
+        list_registered_documents,
+        to_canonical_relative_path,
     )
-    
+    from app.tasks.queue import ingest_queue
+
+    sebi_report = None
+    src = (request.source_path or "").strip().lower()
+    if src in ("sebi", "sebi_rss", "all"):
+        try:
+            from app.engine.sebi_feed_ingester import SEBIFeedIngester
+            sebi_report = SEBIFeedIngester().run_daily_sebi_poll()
+        except Exception as exc:
+            logger.warning("SEBI poll during ingestion/run failed cleanly: %s", exc)
+            sebi_report = {"errors": [str(exc)], "downloaded_count": 0}
+
+    disk_files = iter_canonical_source_files()
+    if src and src not in ("sebi", "sebi_rss", "all", "manual", "source_docs"):
+        disk_files = [
+            p for p in disk_files
+            if src in p.name.lower() or src in to_canonical_relative_path(p).lower()
+        ]
+
+    registered = {
+        d["canonical_path"]: d
+        for d in list_registered_documents(include_deleted=False)
+    }
+    if request.force_reindex:
+        to_queue = list(disk_files)
+    else:
+        to_queue = [
+            p for p in disk_files
+            if to_canonical_relative_path(p) not in registered
+            or not registered[to_canonical_relative_path(p)].get("vector_synced")
+        ]
+
+    job_id = None
+    if to_queue:
+        job = ingest_queue.enqueue(
+            to_queue,
+            source="admin_pipeline_run",
+            triggered_by=current_user.username,
+        )
+        job_id = job.job_id
+
+    logger.info(
+        "Ingestion triggered: source=%s, queued=%d, force_reindex=%s, triggered_by=%s",
+        request.source_path, len(to_queue), request.force_reindex, current_user.username,
+    )
+
     return {
-        "status": "queued",
-        "message": "Ingestion job queued successfully",
+        "status": "queued" if to_queue else "up_to_date",
+        "job_id": job_id,
+        "queued_count": len(to_queue),
+        "queued_files": [p.name for p in to_queue],
+        "source_root": str(canonical_source_root()),
+        "sebi_poll": sebi_report,
+        "message": (
+            f"Queued {len(to_queue)} document(s) for canonical ingestion"
+            if to_queue
+            else "All canonical source documents are already indexed"
+        ),
         "triggered_by": current_user.username,
-        "timestamp": datetime.now(timezone.utc).isoformat()
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -457,7 +515,7 @@ async def upload_source_file(
     authorized_by: Optional[str] = Form(None),
     source_url: Optional[str] = Form(None),
 ) -> dict:
-    """Upload source file for ingestion. Requires admin or compliance_officer role."""
+    """Upload a document or crawl a URL into canonical source_docs/ and enqueue ingestion."""
     user_role = _normalize_role(current_user.role)
     if user_role not in ["admin", "compliance_officer"]:
         raise HTTPException(
@@ -465,36 +523,127 @@ async def upload_source_file(
             detail="Upload requires admin or compliance_officer role"
         )
 
-    if file is not None and file.filename:
-        safe_name = Path(file.filename).name
-        upload_dir = Path(__file__).resolve().parent.parent.parent.parent / "data" / "uploads"
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        content = await file.read()
-        sha256_hex = hashlib.sha256(content).hexdigest()
-        dest_path = upload_dir / safe_name
-        dest_path.write_bytes(content)
-        logger.info(
-            "Uploaded ingestion file: name=%s, size=%d, sha256=%s, by=%s",
-            safe_name, len(content), sha256_hex[:12], current_user.username,
-        )
-        return {
-            "status": "accepted",
-            "filename": safe_name,
-            "bytes": len(content),
-            "sha256": sha256_hex,
-            "doc_type": doc_type,
-            "department": department,
-            "entity_type": entity_type,
-            "source_url": source_url,
-            "message": f"Document '{safe_name}' uploaded and queued for ingestion (SHA-256: {sha256_hex[:12]}).",
-            "authorized_by": authorized_by or current_user.username,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
+    from app.services.document_registry import (
+        SUPPORTED_NON_TABULAR_EXTS,
+        resolve_document_identity,
+        sanitize_filename,
+        save_bytes_into_canonical_source_docs,
+        upsert_document_record,
+    )
+    from app.contracts.identity import generate_document_version_id
+    from app.tasks.queue import ingest_queue
 
+    dest_path: Optional[Path] = None
+    content: bytes = b""
+    effective_source_type = "manual_upload"
+
+    if file is not None and file.filename:
+        safe_name = sanitize_filename(file.filename)
+        ext = Path(safe_name).suffix.lower()
+        if ext not in SUPPORTED_NON_TABULAR_EXTS and ext not in {".csv", ".xlsx", ".xls"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported file extension {ext!r}. Allowed: {sorted(SUPPORTED_NON_TABULAR_EXTS)}",
+            )
+        content = await file.read()
+        if not content:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty",
+            )
+        if ext in SUPPORTED_NON_TABULAR_EXTS:
+            dest_path = save_bytes_into_canonical_source_docs(content, safe_name)
+        else:
+            upload_dir = Path(__file__).resolve().parent.parent.parent.parent / "data" / "uploads"
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = upload_dir / safe_name
+            dest_path.write_bytes(content)
+    elif source_url and source_url.strip():
+        effective_source_type = "url_crawl"
+        try:
+            from app.engine.sebi_feed_ingester import SEBIFeedIngester
+            ing = SEBIFeedIngester()
+            fetched_path = await asyncio.to_thread(ing.download_circular_pdf, source_url.strip())
+            if fetched_path and fetched_path.exists():
+                dest_path = fetched_path
+                content = dest_path.read_bytes()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to fetch document from URL: {exc}",
+            )
+        if dest_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Could not download a supported document from URL: {source_url}",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either a file upload or source_url must be provided",
+        )
+
+    sha256_hex = hashlib.sha256(content).hexdigest()
+    canonical_rel, source_id, doc_id, _ = resolve_document_identity(dest_path)
+    doc_ver_id = generate_document_version_id(doc_id, sha256_hex)
+
+    # Queue non-tabular files into canonical async ingestion worker
+    job_id = None
+    job_status = "queued"
+    if dest_path.suffix.lower() in SUPPORTED_NON_TABULAR_EXTS:
+        from app.api.deps import get_container
+        try:
+            get_container()  # Ensure ingest_queue worker + pipeline are bound
+        except Exception as container_exc:
+            logger.debug("Container warmup note during upload: %s", container_exc)
+
+        upsert_document_record(
+            document_id=doc_id,
+            source_id=source_id,
+            document_version_id=doc_ver_id,
+            canonical_path=canonical_rel,
+            filename=dest_path.name,
+            ext=dest_path.suffix.lower(),
+            content_sha256=sha256_hex,
+            file_size_bytes=len(content),
+            corpus_version=getattr(get_settings(), "active_corpus_version", "v2_baseline_20260814"),
+            chunk_count=0,
+            vector_synced=False,
+            graph_synced=False,
+            status="queued",
+            source_type=effective_source_type,
+            source_url=source_url,
+            uploaded_by=authorized_by or current_user.username,
+            metadata={"doc_type": doc_type, "department": department, "entity_type": entity_type},
+        )
+        job = ingest_queue.enqueue(
+            [dest_path],
+            source=effective_source_type,
+            triggered_by=authorized_by or current_user.username,
+        )
+        job_id = job.job_id
+        job_status = job.status
+
+    logger.info(
+        "Uploaded canonical file: name=%s, path=%s, job_id=%s, size=%d, sha256=%s, by=%s",
+        dest_path.name, canonical_rel, job_id, len(content), sha256_hex[:12], current_user.username,
+    )
     return {
-        "status": "pending",
-        "message": "File upload endpoint ready for multi-part submission",
-        "authorized_by": current_user.username,
+        "status": "accepted",
+        "job_id": job_id,
+        "job_status": job_status,
+        "document_id": doc_id,
+        "source_id": source_id,
+        "canonical_path": canonical_rel,
+        "filename": dest_path.name,
+        "bytes": len(content),
+        "sha256": sha256_hex,
+        "doc_type": doc_type,
+        "department": department,
+        "entity_type": entity_type,
+        "source_url": source_url,
+        "message": f"Document '{dest_path.name}' saved to source_docs ({canonical_rel}) and queued for indexing (job={job_id}).",
+        "authorized_by": authorized_by or current_user.username,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -628,7 +777,6 @@ async def clear_runtime_state(
     if req.clear_repair_patches:
         try:
             from app.graph.correction_patch_layer import get_correction_patch_layer
-            import json as _json
             patch_layer = get_correction_patch_layer()
             if target_user:
                 db_ids = {d.get("patch_id") for d in (patch_layer._db_load_all() or [])}
@@ -636,16 +784,6 @@ async def clear_runtime_state(
                     for k, v in list(patch_layer._mem_store.items()):
                         if not isinstance(v, dict) or v.get("patch_id") not in db_ids:
                             patch_layer._mem_store.pop(k, None)
-                if patch_layer.redis is not None:
-                    try:
-                        for rk in patch_layer.redis.scan_iter("patch:*"):
-                            raw = patch_layer.redis.get(rk)
-                            if raw:
-                                parsed = _json.loads(raw)
-                                if parsed.get("patch_id") not in db_ids:
-                                    patch_layer.redis.delete(rk)
-                    except Exception:
-                        pass
             else:
                 patch_layer.clear_all()
             cleared_layers.append("correction_patch_layer")
@@ -966,17 +1104,51 @@ async def check_staleness(
         )
     
     threshold_hours = request.threshold_hours if request else 24
-    
+
+    from app.api.deps import get_container
+    from app.services.document_registry import compute_sync_status
+    import os
+
+    try:
+        container = get_container()
+        sync_info = compute_sync_status(
+            vector_store=container.vector,
+            graph_client=container.graph,
+        )
+        index_path = getattr(getattr(container.vector, "client", container.vector), "_index_path", None)
+    except Exception as exc:
+        logger.warning("Staleness sync status check fell back to disk-only counts: %s", exc)
+        sync_info = compute_sync_status()
+        index_path = None
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    vec_age_hours = 0.0
+    if index_path and os.path.exists(index_path):
+        vec_age_hours = round(max(0.0, (now_ts - os.path.getmtime(index_path)) / 3600.0), 2)
+
+    drift_items = (
+        len(sync_info.get("disk_only_files", []))
+        + len(sync_info.get("db_missing_disk", []))
+        + len(sync_info.get("db_missing_in_vector", []))
+        + int(sync_info.get("orphan_index_ids", 0) or 0)
+        + int(sync_info.get("orphan_payload_ids", 0) or 0)
+    )
+    is_stale = vec_age_hours > float(threshold_hours) or drift_items > 0
+
     return {
         "status": "checked",
         "threshold_hours": threshold_hours,
         "financial_data_age_hours": 0,
-        "graph_data_age_hours": 0,
-        "vector_index_age_hours": 0,
-        "is_stale": False,
-        "drift_detected": False,
-        "stale_count": 0,
-        "summary": "Staleness check complete — sampled documents verified against provenance ledger. No drift detected.",
+        "graph_data_age_hours": 0 if sync_info.get("graph_connected") else -1,
+        "vector_index_age_hours": vec_age_hours,
+        "is_stale": is_stale,
+        "drift_detected": not sync_info.get("in_sync", False),
+        "stale_count": drift_items,
+        "sync_status": sync_info,
+        "summary": (
+            f"Staleness & parity check complete: {sync_info.get('source_docs_count', 0)} disk files, "
+            f"{sync_info.get('vector_index_ntotal', 0)} vectors, in_sync={sync_info.get('in_sync')}."
+        ),
         "checked_by": current_user.username,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -1014,6 +1186,12 @@ async def list_ingestion_tasks(
     
     tasks = []
     try:
+        from app.tasks.queue import ingest_queue
+        tasks.extend(ingest_queue.list_jobs(limit=limit, offset=offset, status_filter=status_filter))
+    except Exception as exc:
+        logger.debug("Could not query ingest_queue jobs: %s", exc)
+
+    try:
         from app.schemas.reindex_jobs_table import ReindexJob
         with SessionLocal() as session:
             query = session.query(ReindexJob)
@@ -1038,7 +1216,7 @@ async def list_ingestion_tasks(
         logger.debug("Could not query reindex_jobs for tasks: %s", exc)
     
     return {
-        "tasks": tasks,
+        "tasks": tasks[:limit],
         "total": len(tasks),
         "limit": limit,
         "offset": offset,
@@ -1073,6 +1251,14 @@ async def list_active_ingestion_tasks(
     
     active_tasks = []
     try:
+        from app.tasks.queue import ingest_queue
+        for t in ingest_queue.list_jobs(limit=50):
+            if str(t.get("status", "")).lower() in ("queued", "running", "pending"):
+                active_tasks.append(t)
+    except Exception as exc:
+        logger.debug("Could not query active ingest_queue tasks: %s", exc)
+
+    try:
         from app.schemas.reindex_jobs_table import ReindexJob
         with SessionLocal() as session:
             jobs = session.query(ReindexJob).filter(ReindexJob.status.in_(["pending", "running"])).all()
@@ -1092,6 +1278,87 @@ async def list_active_ingestion_tasks(
         "retrieved_by": current_user.username,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@router.get("/ingestion/documents")
+async def list_registered_corpus_documents(
+    current_user: CurrentUser,
+    include_deleted: bool = False,
+) -> dict:
+    """List canonical documents with disk, vector, and graph synchronization state."""
+    user_role = _normalize_role(current_user.role)
+    if user_role not in ["admin", "compliance_officer", "reviewer"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document registry requires admin, compliance_officer, or reviewer role",
+        )
+    from app.services.document_registry import list_registered_documents
+    docs = list_registered_documents(include_deleted=include_deleted)
+    return {
+        "documents": docs,
+        "total": len(docs),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@router.get("/ingestion/sync-status")
+async def get_ingestion_sync_status(current_user: CurrentUser) -> dict:
+    """Compute real parity across source_docs, SQL registry, FAISS index, and Neo4j graph."""
+    user_role = _normalize_role(current_user.role)
+    if user_role not in ["admin", "compliance_officer", "reviewer"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sync status requires admin, compliance_officer, or reviewer role",
+        )
+    from app.api.deps import get_container
+    from app.services.document_registry import compute_sync_status
+    container = get_container()
+    status_report = compute_sync_status(
+        vector_store=container.vector,
+        graph_client=container.graph,
+    )
+    status_report["timestamp"] = datetime.now(timezone.utc).isoformat()
+    return status_report
+
+
+@router.delete("/ingestion/documents/{document_id}")
+async def delete_ingested_document(
+    document_id: str,
+    current_user: CurrentUser,
+    delete_source_file: bool = True,
+) -> dict:
+    """Delete an ingested document across FAISS, Neo4j graph, SQL registry, and source_docs/."""
+    user_role = _normalize_role(current_user.role)
+    if user_role not in ["admin", "compliance_officer"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document deletion requires admin or compliance_officer role",
+        )
+    from app.api.deps import get_container
+    from app.retrieval.cache import get_semantic_cache
+    from app.services.document_registry import delete_document_everywhere
+
+    container = get_container()
+    result = await delete_document_everywhere(
+        document_id,
+        vector_store=container.vector,
+        graph_client=container.graph,
+        delete_source_file=delete_source_file,
+    )
+    if not result.get("deleted"):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=result.get("error") or "Deletion failed",
+        )
+    try:
+        get_semantic_cache().invalidate()
+    except Exception:
+        pass
+    logger.info(
+        "Admin deleted document=%s (vectors_removed=%s, file_deleted=%s, by=%s)",
+        document_id, result.get("vectors_removed"), result.get("file_deleted"), current_user.username,
+    )
+    return result
 
 
 # ── Regulatory Edge Review ──────────────────────────────────────────────────

@@ -10,15 +10,13 @@ Verifies:
 1. Cache key generation enforces mandatory user_id and tenant scoping.
 2. User isolation across cache keys prevents cross-user collisions.
 3. Invalidation functions safely target only the specified user's data.
-4. UserScopedRedisCache enforces boundary isolation.
-5. text_to_cypher, entity_resolver, hyde, intent_cache, and SemanticQueryCache
+4. text_to_cypher, entity_resolver, hyde, intent_cache, and SemanticQueryCache
    strictly isolate cached responses between users.
 """
 import pytest
 import numpy as np
 
 from app.core.cache_utils import generate_cache_key, invalidate_user_cache
-from app.core.redis_client import UserScopedRedisCache
 from app.engine import text_to_cypher, entity_resolver, hyde
 from app.engine.intent_cache import IntentAwareCache, CacheEntry
 from app.retrieval.cache import SemanticQueryCache
@@ -82,68 +80,6 @@ def test_invalidate_user_cache_in_memory():
     assert key_a2 not in store
     assert key_b1 in store
     assert store[key_b1] == "val_b1"
-
-
-def test_user_scoped_redis_cache_isolation():
-    """Verify UserScopedRedisCache prevents cross-user access."""
-    class FakeRedis:
-        def __init__(self):
-            self._storage = {}
-
-        def get(self, key):
-            return self._storage.get(key)
-
-        def setex(self, key, ttl, val):
-            self._storage[key] = val
-            return True
-
-        def keys(self, pattern):
-            import fnmatch
-            return [k for k in self._storage if fnmatch.fnmatch(k, pattern)]
-
-        def delete(self, *keys):
-            count = 0
-            for k in keys:
-                if k in self._storage:
-                    del self._storage[k]
-                    count += 1
-            return count
-
-    fake_redis = FakeRedis()
-    cache = UserScopedRedisCache(fake_redis)
-
-    # Set value for Alice
-    cache.set(
-        namespace="vector_search",
-        key_components={"query": "risk metrics"},
-        value={"score": 0.95, "text": "Confidential portfolio details for Alice"},
-        user_id="alice",
-        tenant_id="amc_1",
-    )
-
-    # Bob attempts to fetch with identical query components
-    bob_val = cache.get(
-        namespace="vector_search",
-        key_components={"query": "risk metrics"},
-        user_id="bob",
-        tenant_id="amc_1",
-    )
-    assert bob_val is None
-
-    # Alice fetches with identical query components
-    alice_val = cache.get(
-        namespace="vector_search",
-        key_components={"query": "risk metrics"},
-        user_id="alice",
-        tenant_id="amc_1",
-    )
-    assert alice_val is not None
-    assert alice_val["score"] == 0.95
-
-    # Invalidate Alice's cache
-    deleted = cache.invalidate_user("alice", tenant_id="amc_1", namespace="vector_search")
-    assert deleted == 1
-    assert cache.get("vector_search", {"query": "risk metrics"}, "alice", "amc_1") is None
 
 
 def test_cypher_cache_user_isolation():

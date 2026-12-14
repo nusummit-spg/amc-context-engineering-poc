@@ -11,12 +11,11 @@ correction_patch_layer.py
 Shadow correction layer providing immediate, reversible overrides to canonical facts.
 Ensures user feedback corrections are immediately visible in retrieval context (<50ms)
 before weekly governance review promotes them to the canonical Neo4j knowledge graph.
-Backed by Redis with an in-memory fallback.
+Backed by the durable correction_patches table with an in-memory cache.
 """
 
 import json
 import logging
-import os
 import re
 import threading
 import uuid
@@ -191,25 +190,23 @@ class CorrectionPatchLayer:
         "alpha", "beta", "risk_grade", "fund_manager", "benchmark"
     ]
 
-    def __init__(self, redis_client: Any = None, ttl_days: int = DEFAULT_TTL_DAYS, session_factory: Any = None):
+    def __init__(self, ttl_days: int = DEFAULT_TTL_DAYS, session_factory: Any = None):
         """Initialize a new instance of CorrectionPatchLayer.
 
         Args:
-            redis_client (Any): The redis client.
             ttl_days (int): Collection or list of ttl days.
             session_factory (Any): SQLAlchemy session factory for the durable patch table
                 (defaults to app.core.database.SessionLocal).
         """
-        self.redis = redis_client
         self.ttl_days = ttl_days
         self.ttl_seconds = ttl_days * 86400
         self._lock = threading.Lock()
-        # In-memory storage fallback when Redis is absent
+        # In-memory cache alongside the durable patch table
         self._mem_store: Dict[str, Dict[str, Any]] = {}
         self._session_factory = session_factory
 
     # ── Durable store (correction_patches table) ───────────────────────────
-    # Memory and Redis are caches. The table is what survives a restart and what every worker reads, so a
+    # Memory is a cache. The table is what survives a restart and what every worker reads, so a
     # promoted patch keeps serving after a reload and a rollback in one worker stops it everywhere.
 
     def _sessions(self):
@@ -237,7 +234,7 @@ class CorrectionPatchLayer:
             logger.info("PATCH_PERSISTED: %s status=%s (%s.%s)", patch_dict["patch_id"], status,
                         patch_dict.get("entity_id"), patch_dict.get("attribute"))
         except Exception as exc:
-            logger.warning("Durable patch write failed for %s (serving continues from memory/Redis): %s",
+            logger.warning("Durable patch write failed for %s (serving continues from memory): %s",
                            patch_dict.get("patch_id"), exc)
 
     def _db_delete(self, patch_id: Optional[str] = None) -> None:
@@ -253,13 +250,13 @@ class CorrectionPatchLayer:
             logger.warning("Durable patch delete failed for %s: %s", patch_id or "<all>", exc)
 
     def _db_load_all(self) -> Optional[List[Dict[str, Any]]]:
-        """Every durable patch, or None when the table cannot be read (callers then use memory/Redis only)."""
+        """Every durable patch, or None when the table cannot be read (callers then use memory only)."""
         try:
             from app.schemas.correction_patches_table import CorrectionPatchRecord
             with self._sessions()() as db:
                 return [json.loads(r.payload_json) for r in db.query(CorrectionPatchRecord).all()]
         except Exception as exc:
-            logger.warning("Durable patch store unreadable; serving from memory/Redis only (a restart will lose ACTIVE patches): %s", exc)
+            logger.warning("Durable patch store unreadable; serving from memory only (a restart will lose ACTIVE patches): %s", exc)
             return None
 
     def patch_generation(self) -> str:
@@ -469,26 +466,13 @@ class CorrectionPatchLayer:
         )
 
         patch_dict = asdict(patch)
-        patch_json = json.dumps(patch_dict)
-
-        written_to_redis = False
-        if self.redis is not None:
-            try:
-                self.redis.set(patch_key, patch_json)
-                if not approved:
-                    self.redis.expire(patch_key, self.ttl_seconds)
-                written_to_redis = True
-                logger.info("✅ Wrote patch %s v%d to Redis key %s (approved=%s)", 
-                           patch_id, version, patch_key, approved)
-            except Exception as exc:
-                logger.warning("Redis set failed, falling back to memory: %s", exc)
 
         with self._lock:
             self._mem_store[patch_key] = patch_dict
         self._db_save(patch_dict)
-        logger.info("PATCH_CREATED: %s for %s.%s -> %s (confidence=%.3f, status=%s, redis=%s, source=%s)",
+        logger.info("PATCH_CREATED: %s for %s.%s -> %s (confidence=%.3f, status=%s, source=%s)",
                     patch_id, patch.entity_id, patch.attribute, patch.corrected_value, patch.confidence,
-                    getattr(patch.status, "value", patch.status), written_to_redis, source_type)
+                    getattr(patch.status, "value", patch.status), source_type)
 
         # GAP 2: Track patch confidence
         metrics = get_patch_metrics()
@@ -518,19 +502,7 @@ class CorrectionPatchLayer:
         """
         patch_key = self._make_key(entity_id, attribute)
 
-        # 1. Try Redis
-        if self.redis is not None:
-            try:
-                patch_json = self.redis.get(patch_key)
-                if patch_json:
-                    data = json.loads(patch_json)
-                    patch = CorrectionPatch(**data)
-                    if not self._is_expired(patch):
-                        return patch
-            except Exception as exc:
-                logger.debug("Redis get notice: %s", exc)
-
-        # 2. Fall back to in-memory store
+        # 1. Try in-memory store
         with self._lock:
             data = self._mem_store.get(patch_key)
             if data:
@@ -540,7 +512,7 @@ class CorrectionPatchLayer:
                 else:
                     del self._mem_store[patch_key]
 
-        # 3. Durable store (after a restart memory is empty): the most recently created live patch
+        # 2. Durable store (after a restart memory is empty): the most recently created live patch
         e_key, a_key = entity_id.strip(), attribute.strip()
         candidates = [p for p in self.get_all_patches() if p.entity_id == e_key and p.attribute == a_key]
         if candidates:
@@ -568,7 +540,6 @@ class CorrectionPatchLayer:
             List[CorrectionPatch]: List of resulting items or records.
         """
         patches: List[CorrectionPatch] = []
-        seen_keys = set()
         seen_patch_ids = set()
 
         # Durable rows win: they carry the latest status written by ANY worker (memory may be stale or empty).
@@ -583,37 +554,15 @@ class CorrectionPatchLayer:
             seen_patch_ids.add(p.patch_id)
             patches.append(p)
 
-        if self.redis is not None:
-            try:
-                cursor = 0
-                while True:
-                    cursor, keys = self.redis.scan(cursor=cursor, match="patch:*", count=100)
-                    for k in keys:
-                        seen_keys.add(k)
-                        val = self.redis.get(k)
-                        if val:
-                            try:
-                                p = CorrectionPatch(**json.loads(val))
-                                if not self._is_expired(p) and p.patch_id not in seen_patch_ids:
-                                    seen_patch_ids.add(p.patch_id)
-                                    patches.append(p)
-                            except Exception:
-                                pass
-                    if cursor == 0:
-                        break
-            except Exception as exc:
-                logger.warning("Redis scan failed; reading patches from the durable store and memory: %s", exc)
-
         with self._lock:
             for k, data in list(self._mem_store.items()):
-                if k not in seen_keys:
-                    p = CorrectionPatch(**data)
-                    if not self._is_expired(p):
-                        if p.patch_id not in seen_patch_ids:
-                            seen_patch_ids.add(p.patch_id)
-                            patches.append(p)
-                    else:
-                        del self._mem_store[k]
+                p = CorrectionPatch(**data)
+                if not self._is_expired(p):
+                    if p.patch_id not in seen_patch_ids:
+                        seen_patch_ids.add(p.patch_id)
+                        patches.append(p)
+                else:
+                    del self._mem_store[k]
 
         return patches
 
@@ -871,14 +820,6 @@ class CorrectionPatchLayer:
         target_patch.approved = True
         target_patch.expires_at = None
         updated_dict = asdict(target_patch)
-        updated_json = json.dumps(updated_dict)
-
-        if self.redis is not None:
-            try:
-                self.redis.set(patch_key, updated_json)
-                self.redis.persist(patch_key)
-            except Exception as exc:
-                logger.warning("Redis persist failed (memory copy kept): %s", exc)
 
         with self._lock:
             self._mem_store[patch_key] = updated_dict
@@ -919,11 +860,6 @@ class CorrectionPatchLayer:
             return False
 
         patch_key = self._make_key(target_patch.entity_id, target_patch.attribute)
-        if self.redis is not None:
-            try:
-                self.redis.delete(patch_key)
-            except Exception as exc:
-                logger.warning("Redis delete failed: %s", exc)
 
         with self._lock:
             for k, v in list(self._mem_store.items()):
@@ -935,16 +871,10 @@ class CorrectionPatchLayer:
         return True
 
     def clear_all(self) -> None:
-        """Clears all patches from memory, Redis and the durable table (useful for test isolation)."""
+        """Clears all patches from memory and the durable table (useful for test isolation)."""
         with self._lock:
             self._mem_store.clear()
         self._db_delete()
-        if self.redis is not None:
-            try:
-                for k in self.redis.scan_iter("patch:*"):
-                    self.redis.delete(k)
-            except Exception as exc:
-                logger.warning("Redis clear failed: %s", exc)
 
     def approve_patch(self, patch_id: str, neo4j_session: Any = None) -> bool:
         # """Alias for promote_to_permanent.
@@ -1166,14 +1096,6 @@ class CorrectionPatchLayer:
         entity_attr_key = self._make_key(patch.entity_id, patch.attribute)
         
         patch_dict = patch.to_dict() if hasattr(patch, 'to_dict') else asdict(patch)
-        patch_json = json.dumps(patch_dict)
-        
-        if self.redis is not None:
-            try:
-                self.redis.set(patch_key, patch_json)
-                self.redis.set(entity_attr_key, patch_json)
-            except Exception as exc:
-                logger.warning("Redis update failed (memory and durable copies kept): %s", exc)
         
         with self._lock:
             for k, v in list(self._mem_store.items()):
@@ -1198,41 +1120,7 @@ def get_correction_patch_layer() -> CorrectionPatchLayer:
     global _global_patch_layer
     with _layer_lock:
         if _global_patch_layer is None:
-            redis_client = None
-            try:
-                import redis
-                from app.config import get_settings
-                settings = get_settings()
-                redis_url = getattr(settings, "redis_url", None) or os.getenv("REDIS_URL")
-                if redis_url:
-                    client = redis.from_url(
-                        redis_url,
-                        decode_responses=True,
-                        socket_connect_timeout=0.5,
-                        socket_timeout=0.5,
-                    )
-                else:
-                    redis_host = getattr(settings, "redis_host", None) or os.getenv("REDIS_HOST", "localhost")
-                    redis_port = int(getattr(settings, "redis_port", None) or os.getenv("REDIS_PORT", "6379"))
-                    redis_db = int(getattr(settings, "redis_db", 0) or os.getenv("REDIS_DB", "0"))
-                    redis_password = getattr(settings, "redis_password", None) or os.getenv("REDIS_PASSWORD")
-                    redis_ssl = bool(getattr(settings, "redis_ssl", False) or os.getenv("REDIS_SSL", "").lower() in ("1", "true", "yes"))
-                    client = redis.Redis(
-                        host=redis_host,
-                        port=redis_port,
-                        db=redis_db,
-                        password=redis_password,
-                        ssl=redis_ssl,
-                        decode_responses=True,
-                        socket_connect_timeout=0.2,
-                        socket_timeout=0.2,
-                    )
-                client.ping()
-                redis_client = client
-                logger.info("Connected to Redis for CorrectionPatchLayer")
-            except Exception as exc:
-                logger.info("Redis unavailable for CorrectionPatchLayer (%s), running with in-memory fallback", exc)
-            _global_patch_layer = CorrectionPatchLayer(redis_client=redis_client)
+            _global_patch_layer = CorrectionPatchLayer()
         return _global_patch_layer
 
 

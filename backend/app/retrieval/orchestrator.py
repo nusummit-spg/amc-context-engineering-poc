@@ -162,10 +162,10 @@ class RetrievalOrchestrator:
         self._corpus_version = getattr(self._settings, "active_corpus_version", "v2_baseline_20260814")
         self._planner = get_planner()
 
-        # Service clients (microservices mode OR configured repair_service_url)
+        # Service clients (only in microservices mode; monolith uses in-process repair engine)
         self._repair_client = None
         self._repair_circuit_breaker = None
-        if getattr(self._settings, "microservices_mode", False) or getattr(self._settings, "repair_service_url", None):
+        if getattr(self._settings, "microservices_mode", False):
             try:
                 from app.services.repair_client import RepairServiceClient
                 from app.services.circuit_breaker import CircuitBreaker
@@ -400,8 +400,8 @@ class RetrievalOrchestrator:
                 "status": status,
             })
 
-        # 1. Microservices mode (or explicit repair service client): call repair service over HTTP
-        if self._repair_client and (getattr(self._settings, "microservices_mode", False) or getattr(self._settings, "repair_service_url", None)):
+        # 1. Microservices mode: call repair service over HTTP
+        if self._repair_client and getattr(self._settings, "microservices_mode", False):
             try:
                 fn = self._repair_client.get_patches_for_entities
                 supports_query = "query" in inspect.signature(fn).parameters

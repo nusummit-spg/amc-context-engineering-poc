@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Query, Depends
 from pydantic import BaseModel
 
 from . import RepairEngine, RepairConfig
-from .adapters.cache import RedisAdapter, MemoryCacheAdapter, MemoryAdapter
+from .adapters.cache import MemoryCacheAdapter, MemoryAdapter
 from .adapters.graph import Neo4jAdapter, MemoryGraphAdapter
 from .logging import (
     setup_repair_logging,
@@ -55,9 +55,6 @@ def get_repair_engine() -> RepairEngine:
         # Configure from environment
         config = RepairConfig(
             patch_ttl_days=int(os.getenv("PATCH_TTL_DAYS", "7")),
-            use_redis=os.getenv("USE_REDIS", "false").lower() == "true",
-            redis_host=os.getenv("REDIS_HOST", "localhost"),
-            redis_port=int(os.getenv("REDIS_PORT", "6379")),
             enable_tier1_rules=True,
             governance_schedule=os.getenv("GOVERNANCE_SCHEDULE", "0 9 * * FRI"),
             auto_approve_enabled=os.getenv("REPAIR_AUTO_APPROVE_ENABLED", os.getenv("AUTO_APPROVE_ENABLED", "true")).lower() in ("1", "true", "yes"),
@@ -67,19 +64,8 @@ def get_repair_engine() -> RepairEngine:
         )
         
         # Cache adapter
-        if config.use_redis:
-            try:
-                cache_adapter = RedisAdapter(
-                    host=config.redis_host,
-                    port=config.redis_port
-                )
-                logger.info(f"Using Redis cache: {config.redis_host}:{config.redis_port}")
-            except Exception as exc:
-                logger.warning(f"Redis connection failed: {exc}, using in-memory")
-                cache_adapter = MemoryCacheAdapter()
-        else:
-            cache_adapter = MemoryCacheAdapter()
-            logger.info("Using in-memory cache")
+        cache_adapter = MemoryCacheAdapter()
+        logger.info("Using in-memory cache")
         
         # Graph adapter
         neo4j_uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")

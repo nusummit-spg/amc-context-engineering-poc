@@ -12,7 +12,7 @@ Tests:
 - Two workers, commit conflict, rollback conflict
 - Service restart
 
-All tests use disposable Neo4j, isolated FAISS, Redis + temporary SQL database.
+All tests use disposable Neo4j, isolated FAISS + temporary SQL database.
 """
 
 import pytest

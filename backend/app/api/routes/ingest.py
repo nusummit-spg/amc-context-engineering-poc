@@ -41,20 +41,24 @@ async def ingest_file(
     if verified_mode() == 'enforce':
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail='Legacy ingestion disabled; use reviewed quarantine and publication')
-    upload_dir = Path(container.settings.upload_dir)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = Path(file.filename or "upload").name
-    dest = upload_dir / safe_name
+    from app.services.document_registry import sanitize_filename, save_bytes_into_canonical_source_docs
+    safe_name = sanitize_filename(file.filename or "upload")
+    ext = Path(safe_name).suffix.lower()
 
     supported = container.pipeline._registry.supported_extensions()
-    if dest.suffix.lower() not in supported:
+    if ext not in supported:
         raise ValidationFailedError(
-            f"Unsupported file type {dest.suffix!r}", {"supported": supported}
+            f"Unsupported file type {ext!r}", {"supported": supported}
         )
 
-    dest.write_bytes(await file.read())
-    job = ingest_queue.enqueue([dest])
-    return IngestJobResponse(job_id=job.job_id, status=job.status, filename=safe_name)
+    content = await file.read()
+    dest = save_bytes_into_canonical_source_docs(content, safe_name)
+    job = ingest_queue.enqueue(
+        [dest],
+        source="ingest_api",
+        triggered_by=current_user.username,
+    )
+    return IngestJobResponse(job_id=job.job_id, status=job.status, filename=dest.name)
 
 
 @router.post("/batch", response_model=IngestJobResponse)

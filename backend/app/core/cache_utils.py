@@ -69,13 +69,13 @@ def invalidate_user_cache(
 ) -> int:
     """Invalidate all cache entries for a specific user.
 
-    Supports both in-memory dict stores and Redis-like clients.
+    Supports in-memory dict stores.
 
     Returns:
         int: Number of keys deleted
 
     Args:
-        client_or_store (Any): The client or store.
+        client_or_store (Any): The store.
         namespace (str): The namespace.
         user_id (str): Unique identifier of the user.
         tenant_id (Optional[str]): Unique identifier of the tenant.
@@ -86,7 +86,6 @@ def invalidate_user_cache(
     clean_user = str(user_id).strip()
     clean_tenant = str(tenant_id).strip() if tenant_id else None
 
-    # Case 1: In-memory dictionary
     if isinstance(client_or_store, dict):
         keys_to_remove = []
         for key in list(client_or_store.keys()):
@@ -101,20 +100,5 @@ def invalidate_user_cache(
         for k in keys_to_remove:
             client_or_store.pop(k, None)
         return len(keys_to_remove)
-
-    # Case 2: Redis-compatible client
-    if hasattr(client_or_store, "keys") and hasattr(client_or_store, "delete"):
-        pattern_parts = [namespace]
-        if clean_tenant:
-            pattern_parts.extend(["tenant", clean_tenant])
-        pattern_parts.extend(["user", clean_user, "*"])
-        pattern = ":".join(pattern_parts)
-
-        try:
-            matched_keys = client_or_store.keys(pattern)
-            if matched_keys:
-                return client_or_store.delete(*matched_keys)
-        except Exception:
-            return 0
 
     return 0

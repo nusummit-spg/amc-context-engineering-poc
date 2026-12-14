@@ -73,10 +73,15 @@ MIME_TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".ppt": "application/vnd.ms-powerpoint",
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
     ".json": "application/json",
+    ".eml": "message/rfc822",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
 }
 
 
@@ -117,9 +122,20 @@ def resolve_file_path(document_id: str) -> Optional[Path]:
         else:
             return None
 
+    # Check unified document registry first (handles doc_... IDs, source_ids, or canonical filenames)
+    try:
+        from app.services.document_registry import find_document_by_identifier, resolve_canonical_path
+        reg_doc = find_document_by_identifier(decoded_name)
+        if reg_doc is not None and reg_doc.status != "deleted":
+            cand_path = resolve_canonical_path(reg_doc.canonical_path)
+            if cand_path.is_file():
+                return cand_path.resolve()
+    except Exception:
+        pass
+
     # Clean double dots or trailing dots
     clean_stem = decoded_name
-    for ext in (".pdf", ".csv", ".xlsx", ".docx", ".txt", ".md"):
+    for ext in (".pdf", ".csv", ".xlsx", ".docx", ".pptx", ".txt", ".md", ".eml", ".html", ".htm", ".json"):
         if decoded_name.lower().endswith(ext):
             clean_stem = decoded_name[:-len(ext)]
             break

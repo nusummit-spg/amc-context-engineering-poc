@@ -92,17 +92,19 @@ class GovernanceBatch:
                 and audit_ok
                 and four_eyes_ok
             ):
-                report.approved += 1
                 log_step_info(
                     logger,
                     "PATCH_AUTO_APPROVED",
-                    "Patch %s auto-approved (confidence=%.2f > %.2f, risk=LOW)",
+                    "Patch %s eligible for auto-approval (confidence=%.2f > %.2f, risk=LOW, dry_run=%s)",
                     patch.patch_id,
                     patch.confidence,
                     threshold,
+                    dry_run,
                 )
                 if not dry_run:
                     approved = await self.patch_layer.approve_patch(patch.patch_id, actor=actor)
+                    if approved:
+                        report.approved += 1
                     staged = approved and await self.patch_layer.stage_patch(patch.patch_id, actor=actor)
                     graph_applied = False
                     if staged:
@@ -124,9 +126,9 @@ class GovernanceBatch:
                     verified = staged and await self.patch_layer.verify_patch(patch.patch_id, receipt=receipt, actor=actor)
                     activated = verified and await self.patch_layer.activate_patch(patch.patch_id, receipt=receipt, actor=actor)
                     if activated:
-                        report.promoted_to_graph += 1
                         report.deployed += 1
                         if graph_applied:
+                            report.promoted_to_graph += 1
                             try:
                                 await self.graph.delete_shadow_patch(patch.patch_id)
                             except Exception as shadow_exc:

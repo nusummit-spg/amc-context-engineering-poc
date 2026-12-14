@@ -161,35 +161,50 @@ class PatchConflictResolver:
         return "Unknown resolution strategy"
     
     async def _get_existing_patches(
-        self, 
-        patch_layer: Any, 
-        entity_id: str, 
+        self,
+        patch_layer: Any,
+        entity_id: str,
         attribute: str
     ) -> List[dict]:
-        """Query patch layer for existing patches.
+        """Query either amc_repair or backend CorrectionPatchLayer for matching existing patches."""
+        import inspect
+        candidates: List[Any] = []
+        attr_low = (attribute or "").strip().lower()
+        terminal_states = {"REJECTED", "FAILED", "ROLLED_BACK", "SUPERSEDED"}
 
-        Args:
-            patch_layer (Any): The patch layer.
-            entity_id (str): Unique identifier of the entity.
-            attribute (str): The attribute.
+        if hasattr(patch_layer, "get_correction"):
+            res = patch_layer.get_correction(entity_id, attribute)
+            if inspect.isawaitable(res):
+                res = await res
+            if res is not None:
+                candidates = [res]
+        elif hasattr(patch_layer, "get_patches_for_entity"):
+            res = patch_layer.get_patches_for_entity(entity_id)
+            if inspect.isawaitable(res):
+                res = await res
+            candidates = list(res or [])
 
-        Returns:
-            List[dict]: List of resulting items or records.
-        """
-        patch = patch_layer.get_correction(entity_id, attribute)
-        if patch:
-            return [{
+        results: List[dict] = []
+        for patch in candidates:
+            p_status = patch.status.value if hasattr(getattr(patch, "status", None), "value") else str(getattr(patch, "status", "PENDING"))
+            if p_status in terminal_states:
+                continue
+            if attr_low and (getattr(patch, "attribute", "") or "").strip().lower() != attr_low:
+                continue
+            prov = getattr(patch, "provenance", None) or {}
+            src_type = getattr(patch, "source_type", None) or (prov.get("source_type") if isinstance(prov, dict) else None) or "user_feedback"
+            results.append({
                 "entity_id": patch.entity_id,
                 "attribute": patch.attribute,
-                "canonical_value": patch.canonical_value,
+                "canonical_value": getattr(patch, "canonical_value", getattr(patch, "original_value", None)),
                 "corrected_value": patch.corrected_value,
                 "confidence": patch.confidence,
-                "source_type": getattr(patch, "source_type", "user_feedback"),
+                "source_type": src_type,
                 "created_at": patch.created_at,
                 "patch_id": patch.patch_id,
                 "version": getattr(patch, "version", 1),
-            }]
-        return []
+            })
+        return results
     
     async def resolve_conflict(
         self,

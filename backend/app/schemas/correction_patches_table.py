@@ -1,6 +1,6 @@
-"""Durable copy of every correction patch (the serving authority when Redis is absent).
+"""Durable copy of every correction patch (the serving authority across restarts and workers).
 
-Before this table, the serving copy of a patch lived only in process memory unless Redis was reachable, so a
+Before this table, the serving copy of a patch lived only in process memory, so a
 restart, a --reload or a second worker silently stopped serving a promoted patch while the feedback issue and the
 repair proposal stayed "resolved" / "applied" in the database. Every write in CorrectionPatchLayer now lands here.
 """

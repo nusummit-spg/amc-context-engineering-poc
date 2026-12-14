@@ -9,7 +9,7 @@
 test_feedback_phase5_scale_and_hardening.py
 ===========================================
 Phase 5 Comprehensive Integration & Performance Tests covering:
-1. Short-TTL in-memory/Redis cache for GET /api/feedback/status with p95 < 50ms latency validation.
+1. Short-TTL in-memory cache for GET /api/feedback/status with p95 < 50ms latency validation.
 2. Targeted write invalidation on feedback submissions, status updates, and repair actions.
 3. Server-side search (q), status filtering, and limit/offset pagination on GET /api/feedback/issues.
 4. Server-side search (q), status filtering, pagination, and IDOR security on GET /api/feedback/mine.
