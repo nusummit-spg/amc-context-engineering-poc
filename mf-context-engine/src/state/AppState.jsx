@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from "react";
-import { DEFAULT_USER_PROFILES, ROLE_PERMISSIONS, isAdminRole } from "../data/rbac";
+import { DEFAULT_USER_PROFILES, getRolePermissions, isAdminRole } from "../data/rbac";
 // NOTE: `users.json` here is cosmetic mock/display data for the RBAC admin
 // panel only — it holds no credentials and is NOT used for authentication.
 // Real sign-in goes through `loginUser()` against the Python backend, which
@@ -21,11 +21,14 @@ import {
   sendQuery as apiSendQuery,
   clearIntentCache as apiClearIntentCache,
   saveUser as apiSaveUser,
+  updateUserProfile as apiUpdateUserProfile,
+  setUserPassword as apiSetUserPassword,
   deleteUser as apiDeleteUser,
   confirmProposedEdge as apiConfirmProposedEdge,
   rejectProposedEdge as apiRejectProposedEdge,
   loginUser as apiLoginUser,
   logoutUser as apiLogoutUser,
+  fetchCurrentUser as apiFetchCurrentUser,
 } from "../services/api";
 import { hasUserMessage, getUserChatSessionsKey, getUserActiveSessionIdKey, loadUserChatSessions } from "../utils/chatSessionUtils";
 import { generateTraditionalResult, generateHybridResult } from "../data/mockEngine";
@@ -135,33 +138,36 @@ export function AppStateProvider({ children }) {
   // response — the frontend never mints or validates its own credentials,
   // it just stores what the server issued and re-checks the expiry locally.
   const [authSession, setAuthSessionState] = useState(() => {
-    // 1. Check sessionStorage first (active tab/window session)
-    let saved = null;
+    const emptySession = {
+      isAuthenticated: false,
+      authedUsername: null,
+      token: null,
+      expiresAt: null,
+      rememberMe: false,
+      userRole: null,
+    };
+    const candidates = [];
     try {
-      const raw = sessionStorage.getItem(STORAGE_KEYS.AUTH_SESSION);
-      if (raw) saved = JSON.parse(raw);
+      const rawSession = sessionStorage.getItem(STORAGE_KEYS.AUTH_SESSION);
+      if (rawSession) candidates.push(JSON.parse(rawSession));
+    } catch {}
+    try {
+      const rawLocal = localStorage.getItem(STORAGE_KEYS.AUTH_SESSION);
+      if (rawLocal) candidates.push(JSON.parse(rawLocal));
     } catch {}
 
-    // 2. Fall back to localStorage (persisted session when "Remember me" was chosen)
-    if (!saved) {
-      saved = safeStorageGet(STORAGE_KEYS.AUTH_SESSION, {
-        isAuthenticated: false,
-        authedUsername: null,
-        token: null,
-        expiresAt: null,
-        rememberMe: false,
-      });
+    const nowMs = Date.now();
+    for (const candidate of candidates) {
+      if (!candidate || !candidate.isAuthenticated || !candidate.token) continue;
+      if (candidate.expiresAt && candidate.expiresAt * 1000 <= nowMs) continue;
+      return candidate;
     }
 
-    // Defend against a stale/expired session surviving a page reload.
-    if (saved?.isAuthenticated && saved?.expiresAt && saved.expiresAt * 1000 <= Date.now()) {
-      try {
-        sessionStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
-        localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
-      } catch {}
-      return { isAuthenticated: false, authedUsername: null, token: null, expiresAt: null, rememberMe: false };
-    }
-    return saved;
+    try {
+      sessionStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
+      localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
+    } catch {}
+    return emptySession;
   });
   const isAuthenticated = Boolean(authSession?.isAuthenticated);
   const authedUsername = authSession?.authedUsername || null;
@@ -202,12 +208,29 @@ export function AppStateProvider({ children }) {
   }, [isAuthenticated, authSession?.expiresAt, clearAuthSession]);
 
   // ── 1. Users & RBAC State ──────────────────────────────────────────────────
-  const [users, setUsersState] = useState(() => safeStorageGet(STORAGE_KEYS.USERS, INITIAL_USERS));
+  const [users, setUsersState] = useState(() => {
+    const cached = safeStorageGet(STORAGE_KEYS.USERS, null);
+    return Array.isArray(cached) && cached.length > 0 ? cached : INITIAL_USERS;
+  });
+  const [usersError, setUsersError] = useState(null);
   const [activeUsername, setActiveUsernameState] = useState(() => {
+    let sessionUser = null;
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEYS.AUTH_SESSION) || localStorage.getItem(STORAGE_KEYS.AUTH_SESSION);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.isAuthenticated && parsed?.authedUsername) {
+          sessionUser = parsed.authedUsername;
+        }
+      }
+    } catch {}
+    if (sessionUser) return sessionUser;
     const saved = safeStorageGet(STORAGE_KEYS.ACTIVE_USER, null);
-    if (saved) return saved;
-    const initialSession = safeStorageGet(STORAGE_KEYS.AUTH_SESSION, null);
-    return initialSession?.authedUsername || INITIAL_USERS[0].username;
+    if (typeof saved === "string" && saved.trim()) return saved.trim();
+    if (saved && typeof saved === "object" && typeof saved.username === "string" && saved.username.trim()) {
+      return saved.username.trim();
+    }
+    return INITIAL_USERS[0].username;
   });
 
   const setUsers = useCallback((updater) => {
@@ -327,9 +350,21 @@ export function AppStateProvider({ children }) {
   }, [authToken, clearAuthSession]);
 
   const activeUser = useMemo(() => {
-    const found = users.find((u) => u.username === activeUsername);
+    const targetName = authedUsername || activeUsername;
+    const found = users.find((u) => u.username === targetName);
     if (found) return found;
-    const foundAuth = USERS.find((u) => u.username === activeUsername);
+    if (isAuthenticated && authedUsername) {
+      return {
+        username: authedUsername,
+        full_name: authedUsername,
+        role: authSession?.userRole || "viewer",
+        department: "General",
+        email: `${authedUsername}@amc.com`,
+        avatar_initials: authedUsername.slice(0, 2).toUpperCase(),
+        status: "Active",
+      };
+    }
+    const foundAuth = USERS.find((u) => u.username === targetName);
     if (foundAuth) {
       return {
         username: foundAuth.username,
@@ -342,11 +377,75 @@ export function AppStateProvider({ children }) {
       };
     }
     return users[0] || INITIAL_USERS[0] || DEFAULT_USER_PROFILES[0];
-  }, [users, activeUsername]);
+  }, [users, activeUsername, authedUsername, isAuthenticated, authSession?.userRole]);
 
   const activePermissions = useMemo(() => {
-    return ROLE_PERMISSIONS[activeUser.role] || {};
-  }, [activeUser.role]);
+    return getRolePermissions(activeUser?.role);
+  }, [activeUser?.role]);
+
+  // Verify stored token against /api/auth/me on startup / token change,
+  // and listen for 401 unauthorized events from api.js so dead sessions clear cleanly.
+  useEffect(() => {
+    if (!isAuthenticated || !authToken) return undefined;
+    let cancelled = false;
+
+    apiFetchCurrentUser(authToken)
+      .then((meUser) => {
+        if (cancelled || !meUser) return;
+        setActiveUserWithRole(meUser.username, meUser.role);
+        setAuthSessionState((prev) => {
+          const updated = { ...prev, authedUsername: meUser.username, userRole: meUser.role };
+          try {
+            sessionStorage.setItem(STORAGE_KEYS.AUTH_SESSION, JSON.stringify(updated));
+            if (updated.rememberMe) {
+              localStorage.setItem(STORAGE_KEYS.AUTH_SESSION, JSON.stringify(updated));
+            }
+          } catch {}
+          return updated;
+        });
+        setUsersState((prev) => {
+          const profile = {
+            username: meUser.username,
+            full_name: meUser.display_name || meUser.username,
+            display_name: meUser.display_name || meUser.username,
+            role: meUser.role,
+            department: meUser.department,
+            email: meUser.email,
+            avatar_initials: meUser.avatar_initials,
+            status: meUser.status || "Active",
+          };
+          const exists = prev.some((u) => u.username === meUser.username);
+          const next = exists
+            ? prev.map((u) => (u.username === meUser.username ? { ...u, ...profile } : u))
+            : [profile, ...prev];
+          safeStorageSet(STORAGE_KEYS.USERS, next);
+          return next;
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err?.status === 401 || err?.status === 403) {
+          clearAuthSession();
+        }
+      });
+
+    const handleUnauthorized = () => {
+      if (!authToken) {
+        clearAuthSession();
+        return;
+      }
+      apiFetchCurrentUser(authToken).catch((err) => {
+        if (err?.status === 401 || err?.status === 403) {
+          clearAuthSession();
+        }
+      });
+    };
+    window.addEventListener("ns:auth-unauthorized", handleUnauthorized);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("ns:auth-unauthorized", handleUnauthorized);
+    };
+  }, [isAuthenticated, authToken, clearAuthSession, setActiveUserWithRole]);
 
   // ── 2. Navigation & Tabs State ─────────────────────────────────────────────
   const [activeTab, setActiveTabState] = useState(() => safeStorageGet(STORAGE_KEYS.ACTIVE_TAB, 0));
@@ -1375,6 +1474,7 @@ export function AppStateProvider({ children }) {
 
   const refreshUsers = useCallback(async (options = {}) => {
     setIsUsersSyncing(true);
+    setUsersError(null);
     try {
       const u = await fetchUsers(options);
       const rawList = Array.isArray(u) ? u : u?.users;
@@ -1385,6 +1485,7 @@ export function AppStateProvider({ children }) {
       }
     } catch (err) {
       console.warn("Failed to refresh users from backend:", err);
+      setUsersError(err?.message || "Failed to load users from backend.");
     } finally {
       setIsUsersSyncing(false);
     }
@@ -1393,7 +1494,18 @@ export function AppStateProvider({ children }) {
 
   const saveUserProfile = useCallback(
     async (profile) => {
-      const result = await apiSaveUser(profile);
+      let result;
+      if (profile._updateExisting) {
+        const { _updateExisting, username, password, full_name: _fullName, ...updatePayload } = profile;
+        result = await apiUpdateUserProfile(username, updatePayload);
+        if (password) {
+          await apiSetUserPassword(username, password);
+        }
+      } else {
+        const { _updateExisting, ...createPayload } = profile;
+        result = await apiSaveUser(createPayload);
+      }
+      setUsersError(null);
       try {
         const u = await fetchUsers();
         const rawList = Array.isArray(u) ? u : u?.users;
@@ -1411,14 +1523,31 @@ export function AppStateProvider({ children }) {
     [setUsers]
   );
 
+  const updateUserPassword = useCallback(
+    async (username, newPassword) => {
+      const result = await apiSetUserPassword(username, newPassword);
+      setUsersError(null);
+      try {
+        const u = await fetchUsers();
+        const rawList = Array.isArray(u) ? u : u?.users;
+        if (Array.isArray(rawList)) {
+          setUsers(rawList.map(normalizeUserRecord));
+        }
+      } catch {}
+      return result;
+    },
+    [setUsers]
+  );
+
   const deleteUserProfile = useCallback(
     async (username) => {
       const current = (authedUsername || activeUsername || activeUser?.username || "").trim();
-      const normalize = (s) => (s || "").toLowerCase().replace(".", "_");
+      const normalize = (s) => (s || "").toLowerCase().replaceAll(".", "_");
       if (current && username && normalize(current) === normalize(username)) {
         throw new Error("Administrators cannot delete their own account.");
       }
       await apiDeleteUser(username);
+      setUsersError(null);
       try {
         const u = await fetchUsers();
         const rawList = Array.isArray(u) ? u : u?.users;
@@ -1507,10 +1636,10 @@ export function AppStateProvider({ children }) {
 
     // Users & RBAC
     users, setUsers,
-    refreshUsers, isUsersSyncing,
+    refreshUsers, isUsersSyncing, usersError,
     activeUsername, setActiveUsername,
     activeUser, activePermissions,
-    saveUserProfile, deleteUserProfile,
+    saveUserProfile, updateUserPassword, deleteUserProfile,
 
     // Navigation & Tabs & Pages
     activeTab, setActiveTab,
@@ -1581,6 +1710,7 @@ export function useUser() {
     setActiveUsername,
     activePermissions,
     saveUserProfile,
+    updateUserPassword,
     deleteUserProfile,
     isAuthenticated,
     authedUsername,
@@ -1596,6 +1726,7 @@ export function useUser() {
     setActiveUsername,
     permissions: activePermissions,
     saveUserProfile,
+    updateUserPassword,
     deleteUserProfile,
     isAuthenticated,
     authedUsername,

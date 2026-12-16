@@ -30,12 +30,14 @@ from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
+from sqlalchemy import func
 
 from app.api.deps import CurrentUser, get_auth_service
 from app.config import get_settings
 from app.auth.service import AuthService
 from app.core.database import SessionLocal
+from app.core.rate_limiter import get_auth_rate_limiter
 from app.models.auth import UserPublic
 from app.schemas.auth_users_table import AuthUser
 from app.schemas.invitation_token import InvitationToken
@@ -43,6 +45,49 @@ from app.schemas.invitation_token import InvitationToken
 logger = logging.getLogger("app.api.admin")
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+def _find_user_by_username(db, username: str) -> Optional[AuthUser]:
+    """Exact case-insensitive user lookup without SQL LIKE wildcard interpretation."""
+    clean = (username or "").strip().lower()
+    if not clean:
+        return None
+    user = db.query(AuthUser).filter(func.lower(AuthUser.username) == clean).first()
+    if user:
+        return user
+    if "." in clean:
+        alt = clean.replace(".", "_")
+        user = db.query(AuthUser).filter(func.lower(AuthUser.username) == alt).first()
+        if user:
+            return user
+    if "_" in clean:
+        alt = clean.replace("_", ".")
+        user = db.query(AuthUser).filter(func.lower(AuthUser.username) == alt).first()
+        if user:
+            return user
+    return None
+
+
+def _compute_avatar_initials(display_name: Optional[str], username: str) -> str:
+    """Derive 1-2 uppercase initials from display_name or username."""
+    parts = [p for p in (display_name or "").strip().split() if p]
+    if len(parts) >= 2:
+        return f"{parts[0][0]}{parts[1][0]}".upper()
+    if parts:
+        return parts[0][:2].upper()
+    return (username or "U")[:2].upper()
+
+
+def _enforce_tenant_user_scope(current_user: CurrentUser, target_user: AuthUser, username_label: str) -> None:
+    """Ensure non-admin compliance officers cannot access users from another tenant."""
+    user_role = _normalize_role(current_user.role)
+    if user_role == "admin":
+        return
+    if target_user.tenant_id and current_user.tenant_id and target_user.tenant_id != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User '{username_label}' not found",
+        )
 
 
 def _normalize_role(role: Optional[str]) -> str:
@@ -87,13 +132,26 @@ class CreateUserRequest(BaseModel):
     role: str = Field(..., pattern="^(admin|compliance_officer|analyst|viewer|reviewer)$")
     department: str = ""
     tenant_id: Optional[str] = None
+    password: Optional[str] = Field(default=None, max_length=256)
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _validate_optional_password(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Password must be a string")
+        if not value.strip() or len(value) < 12:
+            raise ValueError("Password must be at least 12 non-whitespace characters")
+        return value
 
 
 class CreateUserResponse(BaseModel):
-    """Response after creating a user with a secure invitation token."""
+    """Response after creating a user (activated with password or pending invitation)."""
     username: str
-    invitation_token: str
-    expires_at: str
+    invitation_token: Optional[str] = None
+    expires_at: Optional[str] = None
+    status: str = "Pending"
     message: str
 
 
@@ -110,6 +168,13 @@ class UpdateUserRequest(BaseModel):
 class SetPasswordRequest(BaseModel):
     """Request to set/reset user password (admin operation)."""
     new_password: str = Field(..., min_length=12, max_length=256)
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_non_blank_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password cannot be whitespace only")
+        return value
 
 
 class IngestionTriggerRequest(BaseModel):
@@ -159,7 +224,12 @@ async def list_users(
         query = db.query(AuthUser)
         # Multi-tenant isolation: non-admin compliance officers only see their tenant
         if user_role != "admin" and current_user.tenant_id:
-            query = query.filter(AuthUser.tenant_id == current_user.tenant_id)
+            if current_user.tenant_id == "default":
+                query = query.filter(
+                    (AuthUser.tenant_id == current_user.tenant_id) | (AuthUser.tenant_id.is_(None))
+                )
+            else:
+                query = query.filter(AuthUser.tenant_id == current_user.tenant_id)
         
         users = query.offset(offset).limit(limit).all()
         return [_to_user_public(u) for u in users]
@@ -179,11 +249,13 @@ async def create_user(
     current_user: CurrentUser,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> CreateUserResponse:
-    """Create a new user account with secure invitation flow.
+    """Create a new user account with optional initial password or secure invitation flow.
     
-    SEC-03 FIX: No predictable default passwords. Issues invitation token instead.
-    A05 FIX (C-14): Stores only hashed token, returns plaintext ONCE only.
-    Requires admin role.
+    SEC-03 FIX: No predictable default passwords. When no password is provided,
+    issues a one-time invitation token (hashed in DB, plaintext returned ONCE).
+    When an explicit strong password (>= 12 chars) is provided by the admin,
+    hashes it immediately and activates the account without returning the password.
+    Requires admin or compliance_officer role.
     """
     user_role = _normalize_role(current_user.role)
     if user_role not in ["admin", "compliance_officer"]:
@@ -192,16 +264,57 @@ async def create_user(
             detail="Admin or compliance_officer role required to create users"
         )
     
+    clean_username = request.username.strip()
+    if len(clean_username) < 3 or any(ch.isspace() for ch in clean_username):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Username must be at least 3 characters with no whitespace"
+        )
+
     db = SessionLocal()
     try:
-        # Check if user already exists
-        existing = db.query(AuthUser).filter(AuthUser.username == request.username).first()
+        # Check if user already exists (exact case-insensitive match, no SQL wildcard bug)
+        existing = _find_user_by_username(db, clean_username)
         if existing:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Username '{request.username}' already exists"
+                detail=f"Username '{existing.username}' already exists"
             )
         
+        target_tenant = request.tenant_id or current_user.tenant_id or "default"
+        avatar = _compute_avatar_initials(request.display_name, clean_username)
+
+        if request.password is not None:
+            from app.auth.security import hash_password
+
+            new_user = AuthUser(
+                username=clean_username,
+                password_hash=hash_password(request.password),
+                display_name=request.display_name,
+                email=request.email,
+                role=request.role,
+                department=request.department or "",
+                status="Active",
+                tenant_id=target_tenant,
+                created_at=datetime.now(timezone.utc),
+                avatar_initials=avatar,
+            )
+            db.add(new_user)
+            db.commit()
+
+            logger.info(
+                "User created and activated with admin-set password: username=%s, role=%s, tenant=%s, created_by=%s",
+                clean_username, request.role, target_tenant, current_user.username
+            )
+
+            return CreateUserResponse(
+                username=clean_username,
+                invitation_token=None,
+                expires_at=None,
+                status="Active",
+                message=f"User '{clean_username}' created and activated. They can sign in immediately.",
+            )
+
         # A05: Generate and hash invitation token
         from app.auth.invitation_tokens import (
             generate_invitation_token,
@@ -213,9 +326,8 @@ async def create_user(
         expires_at = datetime.now(timezone.utc) + timedelta(days=7)
         
         # Create user account in pending state (no password yet)
-        target_tenant = request.tenant_id or current_user.tenant_id or "default"
         new_user = AuthUser(
-            username=request.username,
+            username=clean_username,
             password_hash="",  # Set when user accepts invitation
             display_name=request.display_name,
             email=request.email,
@@ -224,14 +336,14 @@ async def create_user(
             status="Pending",
             tenant_id=target_tenant,
             created_at=datetime.now(timezone.utc),
-            avatar_initials=request.display_name[:2].upper() if request.display_name else request.username[:2].upper()
+            avatar_initials=avatar,
         )
         db.add(new_user)
         
         # A05: Store ONLY the hash, not the plaintext token
         invitation = InvitationToken(
             token_hash=token_hash,  # Hashed, not plaintext
-            username=request.username,
+            username=clean_username,
             expires_at=expires_at,
             created_by=current_user.username,
             used=False,
@@ -243,15 +355,16 @@ async def create_user(
         
         logger.info(
             "User created: username=%s, role=%s, tenant=%s, created_by=%s",
-            request.username, request.role, target_tenant, current_user.username
+            clean_username, request.role, target_tenant, current_user.username
         )
         
         # A05: Return plaintext token ONCE only - never stored or logged
         # Admin must deliver this to the user through a secure channel
         return CreateUserResponse(
-            username=request.username,
+            username=clean_username,
             invitation_token=plaintext_token,  # Plaintext returned ONCE
             expires_at=expires_at.isoformat(),
+            status="Pending",
             message=f"User created. Send invitation token to user through secure channel. "
                     f"Token expires at {expires_at.isoformat()}. "
                     "IMPORTANT: This token will NOT be shown again."
@@ -282,7 +395,7 @@ async def get_user(
     Enforces tenant boundary for non-admin viewers.
     """
     user_role = _normalize_role(current_user.role)
-    is_self = (current_user.username == username)
+    is_self = (current_user.username.lower() == username.strip().lower())
     is_admin = (user_role == "admin")
     is_compliance = (user_role == "compliance_officer")
     
@@ -294,7 +407,7 @@ async def get_user(
     
     db = SessionLocal()
     try:
-        user = db.query(AuthUser).filter(AuthUser.username == username).first()
+        user = _find_user_by_username(db, username)
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -303,11 +416,7 @@ async def get_user(
         
         # Tenant isolation: non-admins can only view users in the same tenant
         if not is_admin and not is_self:
-            if user.tenant_id and current_user.tenant_id and user.tenant_id != current_user.tenant_id:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"User '{username}' not found"
-                )
+            _enforce_tenant_user_scope(current_user, user, username)
         
         return _to_user_public(user)
     finally:
@@ -321,7 +430,7 @@ async def update_user(
     current_user: CurrentUser,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> UserPublic:
-    """Update user details. Requires admin role."""
+    """Update user details. Requires admin or compliance_officer role."""
     user_role = _normalize_role(current_user.role)
     if user_role not in ["admin", "compliance_officer"]:
         raise HTTPException(
@@ -331,16 +440,32 @@ async def update_user(
     
     db = SessionLocal()
     try:
-        user = db.query(AuthUser).filter(AuthUser.username == username).first()
+        user = _find_user_by_username(db, username)
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"User '{username}' not found"
             )
+
+        _enforce_tenant_user_scope(current_user, user, username)
+
+        is_self = (user.username.lower() == current_user.username.lower())
+        if is_self:
+            if request.status is not None and request.status.lower() != "active":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot deactivate or suspend your own active administrator account",
+                )
+            if request.role is not None and _normalize_role(request.role) not in ["admin", "compliance_officer"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot remove administrative privileges from your own account",
+                )
         
         # Apply updates
         if request.display_name is not None:
-            user.display_name = request.display_name
+            user.display_name = request.display_name.strip() or user.username
+            user.avatar_initials = _compute_avatar_initials(user.display_name, user.username)
         if request.email is not None:
             user.email = request.email
         if request.role is not None:
@@ -356,7 +481,7 @@ async def update_user(
         db.commit()
         db.refresh(user)
         
-        logger.info("User updated: username=%s, updated_by=%s", username, current_user.username)
+        logger.info("User updated: username=%s, updated_by=%s", user.username, current_user.username)
         return _to_user_public(user)
     except HTTPException:
         db.rollback()
@@ -367,6 +492,80 @@ async def update_user(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update user: {str(exc)}"
+        )
+    finally:
+        db.close()
+
+
+@router.post("/users/{username}/password")
+async def set_user_password(
+    username: str,
+    request: SetPasswordRequest,
+    current_user: CurrentUser,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    """Set or reset a user's password and activate pending accounts.
+
+    Requires admin or compliance_officer role. Enforces tenant boundary for
+    non-admin compliance officers, clears login lockouts, and invalidates
+    outstanding invitation tokens.
+    """
+    user_role = _normalize_role(current_user.role)
+    if user_role not in ["admin", "compliance_officer"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin or compliance_officer role required to set user passwords",
+        )
+
+    db = SessionLocal()
+    try:
+        user = _find_user_by_username(db, username)
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User '{username}' not found",
+            )
+
+        _enforce_tenant_user_scope(current_user, user, username)
+
+        from app.auth.security import hash_password
+
+        user.password_hash = hash_password(request.new_password)
+        if (user.status or "").lower() == "pending":
+            user.status = "Active"
+        user.updated_at = datetime.now(timezone.utc)
+
+        # Remove unused invitation tokens so stale tokens cannot overwrite the password later.
+        db.query(InvitationToken).filter(
+            func.lower(InvitationToken.username) == user.username.lower(),
+            InvitationToken.used.is_(False),
+        ).delete(synchronize_session=False)
+
+        db.commit()
+        db.refresh(user)
+
+        # Clear any prior failed-login lockouts so the user can sign in right away.
+        limiter = get_auth_rate_limiter()
+        await limiter.clear_user_lockout(user.username)
+        if username.strip().lower() != user.username.lower():
+            await limiter.clear_user_lockout(username)
+
+        logger.info("Password updated for user: username=%s, updated_by=%s", user.username, current_user.username)
+        return {
+            "success": True,
+            "username": user.username,
+            "status": user.status,
+            "message": f"Password updated for '{user.username}'. Account status is '{user.status}'.",
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to set password for user %s: %s", username, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to set user password: {str(exc)}",
         )
     finally:
         db.close()
@@ -386,7 +585,7 @@ async def delete_user(
             detail="Admin or compliance_officer role required to delete users"
         )
     
-    if current_user.username == username:
+    if current_user.username.lower() == username.strip().lower():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete your own account"
@@ -394,19 +593,30 @@ async def delete_user(
     
     db = SessionLocal()
     try:
-        user = db.query(AuthUser).filter(AuthUser.username == username).first()
+        user = _find_user_by_username(db, username)
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"User '{username}' not found"
             )
+
+        _enforce_tenant_user_scope(current_user, user, username)
+
+        if current_user.username.lower() == user.username.lower():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot delete your own account"
+            )
         
+        target_username = user.username
         db.delete(user)
         # Also clean up any pending invitation tokens for this user
-        db.query(InvitationToken).filter(InvitationToken.username == username).delete()
+        db.query(InvitationToken).filter(
+            func.lower(InvitationToken.username) == target_username.lower()
+        ).delete(synchronize_session=False)
         db.commit()
         
-        logger.info("User deleted: username=%s, deleted_by=%s", username, current_user.username)
+        logger.info("User deleted: username=%s, deleted_by=%s", target_username, current_user.username)
     except HTTPException:
         db.rollback()
         raise

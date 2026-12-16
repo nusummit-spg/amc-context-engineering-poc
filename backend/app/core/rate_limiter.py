@@ -32,8 +32,8 @@ class AuthRateLimiter:
         self._lock = asyncio.Lock()
     
     def _get_key(self, username: str, client_ip: str) -> str:
-        """Generate rate limit key combining username and IP."""
-        return f"{username}:{client_ip}"
+        """Generate rate limit key combining normalized username and IP."""
+        return f"{(username or '').strip().lower()}:{client_ip}"
     
     async def check_login_allowed(
         self, 
@@ -129,6 +129,21 @@ class AuthRateLimiter:
                 del self._login_attempts[user_key]
             if user_key in self._lockouts:
                 del self._lockouts[user_key]
+
+    async def clear_user_lockout(self, username: str) -> int:
+        """Clear all failed login attempts and lockouts for a user across all IPs."""
+        prefix = f"{(username or '').strip().lower()}:"
+        if prefix == ":":
+            return 0
+        cleared = 0
+        async with self._lock:
+            for key in [k for k in self._login_attempts if k.startswith(prefix)]:
+                del self._login_attempts[key]
+                cleared += 1
+            for key in [k for k in self._lockouts if k.startswith(prefix)]:
+                del self._lockouts[key]
+                cleared += 1
+        return cleared
     
     async def cleanup_expired(self):
         """Remove expired lockouts and old attempts (background task)."""

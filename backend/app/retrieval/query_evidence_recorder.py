@@ -267,7 +267,7 @@ def build_assembled_context_json(
     for i, s in enumerate(sources or []):
         s = _dump(s) or {}
         page = s.get("page_number", s.get("page"))
-        normalised.append({
+        entry: dict[str, Any] = {
             "source_index": s.get("source_index", i + 1),
             "document_id": s.get("document_id") or s.get("name") or s.get("document_title"),
             "chunk_id": s.get("chunk_id") or f"src.{i + 1}",
@@ -275,7 +275,11 @@ def build_assembled_context_json(
             "page_number": page,
             "snippet": s.get("snippet") or "",
             "score": _as_float(s.get("score")),
-        })
+        }
+        for tkey in ("source_version", "source_updated_at", "source_age_days"):
+            if s.get(tkey) is not None:
+                entry[tkey] = s[tkey]
+        normalised.append(entry)
     return {
         "context_text": context_text or "",
         "sources": normalised,

@@ -11,6 +11,7 @@ from pathlib import Path
 from pptx import Presentation
 
 from app.ingestion.parsers.base import BaseParser
+from app.ingestion.parsers.metadata_utils import extract_temporal_metadata
 from app.models.documents import Document, DocumentType, Section
 
 
@@ -56,11 +57,18 @@ class PptxParser(BaseParser):
                     metadata={"slide": index},
                 ))
 
+        temporal = extract_temporal_metadata(
+            text="\n".join(s.text for s in sections),
+            extra_text=prs.core_properties.subject or None,
+            source_version=prs.core_properties.version or None,
+            source_updated_at=prs.core_properties.modified or prs.core_properties.created,
+        )
+
         return Document(
             filename=path.name,
             doc_type=DocumentType.PPTX,
-            title=path.stem.replace("_", " "),
+            title=prs.core_properties.title or path.stem.replace("_", " "),
             source_path=str(path),
             sections=sections or [Section(text="", order=0)],
-            metadata={"slide_count": len(sections)},
+            metadata={"slide_count": len(sections), **temporal},
         )

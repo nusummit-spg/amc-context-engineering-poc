@@ -16,6 +16,7 @@ except ImportError:
     import fitz
 
 from app.ingestion.parsers.base import BaseParser
+from app.ingestion.parsers.metadata_utils import extract_temporal_metadata
 from app.models.documents import Document, DocumentType, Section
 
 logger = logging.getLogger(__name__)
@@ -106,14 +107,20 @@ class PdfParser(BaseParser):
                     current_lines.append("\n[TABLE]\n" + "\n".join(table_text))
             flush()
             page_count = doc.page_count
-            
+            pdf_info = doc.metadata or {}
+            temporal = extract_temporal_metadata(
+                text="\n".join(s.text for s in sections),
+                extra_text=pdf_info.get("subject"),
+                source_updated_at=pdf_info.get("modDate") or pdf_info.get("creationDate"),
+            )
+
             return Document(
                 filename=path.name,
                 doc_type=DocumentType.PDF,
                 title=path.stem.replace("_", " "),
                 source_path=str(path),
                 sections=sections or [Section(text="", order=0)],
-                metadata={"page_count": page_count},
+                metadata={"page_count": page_count, **temporal},
             )
         finally:
             # ALWAYS close, even on exception

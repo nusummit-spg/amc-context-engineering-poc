@@ -138,6 +138,11 @@ def chunk_document(document: Document, max_tokens: int = 400) -> list[Chunk]:
 
         locator = section.heading_path_str or section.title or f"sec_{section.order}"
 
+        doc_temporal = {
+            k: document.metadata[k]
+            for k in ("source_version", "source_updated_at", "source_age_days")
+            if isinstance(document.metadata, dict) and document.metadata.get(k) is not None
+        }
         # Keep table blocks as standalone chunks; chunk prose separately.
         blocks = re.split(r"(\[TABLE\]\n(?:.*\n?)*?)(?=\n\n|\Z)", section.text)
         for block in blocks:
@@ -163,7 +168,7 @@ def chunk_document(document: Document, max_tokens: int = 400) -> list[Chunk]:
                     text=text,
                     token_count=approx_tokens(text),
                     order=order,
-                    metadata={"section_title": section.title, **section.metadata},
+                    metadata={"section_title": section.title, **doc_temporal, **section.metadata},
                 ))
                 order += 1
     return chunks

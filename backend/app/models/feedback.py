@@ -100,6 +100,27 @@ class IssueStatusUpdateRequest(BaseModel):
     actor_id: Optional[str] = Field(default=None, description="Actor initiating transition")
 
 
+class IssueFeedbackCategoryDetail(BaseModel):
+    code: str
+    label: str
+
+
+class IssueFeedbackEntryOut(BaseModel):
+    feedback_id: str
+    actor_id: Optional[str] = None
+    actor_role: Optional[str] = None
+    selected_categories: list[str] = Field(default_factory=list)
+    selected_category_details: list[IssueFeedbackCategoryDetail] = Field(default_factory=list)
+    feedback_text: Optional[str] = None
+    query_text: Optional[str] = None
+    response_id: Optional[str] = None
+    session_id: Optional[str] = None
+    turn_number: Optional[int] = None
+    match_type: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class FeedbackIssueDetailOut(BaseModel):
     issue_id: str
     canonical_query_text: str
@@ -115,6 +136,8 @@ class FeedbackIssueDetailOut(BaseModel):
     resolution_notes: Optional[str] = None
     linked_feedback_count: int = 0
     linked_feedback_ids: list[str] = Field(default_factory=list)
+    category_breakdown: list[CategoryBreakdownItem] = Field(default_factory=list)
+    feedback_entries: list[IssueFeedbackEntryOut] = Field(default_factory=list)
 
 
 class FeedbackIssueListOut(BaseModel):

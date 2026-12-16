@@ -304,21 +304,27 @@ async def accept_invitation(
             )
         
         # Check expiration
-        if datetime.now(timezone.utc) > invitation.expires_at.replace(tzinfo=timezone.utc):
+        expires_at = (
+            invitation.expires_at
+            if invitation.expires_at.tzinfo is not None
+            else invitation.expires_at.replace(tzinfo=timezone.utc)
+        )
+        if datetime.now(timezone.utc) > expires_at:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invitation token has expired"
             )
         
         # Validate password strength
-        if len(payload.password) < 12:
+        if not payload.password.strip() or len(payload.password) < 12:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Password must be at least 12 characters"
             )
         
         # Find user
-        user = db.query(AuthUser).filter(AuthUser.username == invitation.username).first()
+        from sqlalchemy import func
+        user = db.query(AuthUser).filter(func.lower(AuthUser.username) == invitation.username.lower()).first()
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -340,6 +346,7 @@ async def accept_invitation(
         invitation.last_attempt_at = None
         
         db.commit()
+        await get_auth_rate_limiter().clear_user_lockout(user.username)
         
         logger.info(
             "Invitation accepted: username=%s, ip=%s",

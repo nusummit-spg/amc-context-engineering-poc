@@ -1,0 +1,25 @@
+SCHEME METADATA AND IDENTIFIERS:
+Entity: NuSummit Horizon Flexi Cap Fund
+ISIN: INF999K01T01
+AMC: NuSummit Asset Management Pvt. Ltd.
+Benchmark: NIFTY 500 TRI
+Source Version: v2
+As Of Date: 2026-12-15
+
+DIRECT PLAN TER:
+For NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01), the Direct Plan Total Expense Ratio (TER) is 0.85% per annum.
+
+NET ASSET VALUE (NAV):
+For NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01), the current Net Asset Value (NAV) is ₹142.50 per unit.
+
+ASSETS UNDER MANAGEMENT (AUM):
+For NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01), the Assets Under Management (AUM) stand at ₹4500 Cr.
+
+EXIT LOAD DETAILS:
+For NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01), the Exit Load is 1.00% if redeemed or switched out within 365 days from allotment.
+
+MINIMUM INVESTMENT:
+For NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01), the minimum lump-sum investment is ₹5000.
+
+SEBI AND AMFI REGULATORY THRESHOLD:
+In accordance with SEBI Master Circular and AMFI compliance guidelines, NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01) must maintain a minimum statutory equity allocation of 65% across market capitalizations. Any breach of this mandatory regulatory threshold requires compliance reporting.

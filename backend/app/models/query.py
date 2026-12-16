@@ -109,14 +109,17 @@ class GraphFact(BaseModel):
 
 class RetrievedChunk(BaseModel):
     """A vector-retrieved chunk, ranked by cosine similarity."""
-    chunk_id:       str           = Field(min_length=1)
-    document_id:    str
-    document_title: Optional[str] = None
-    text:           str
-    score:          float         = Field(ge=0.0, le=1.0)
-    taxonomy_paths: list[str]     = Field(default_factory=list)
-    page:           Optional[int] = None
-    page_start:     Optional[int] = None
+    chunk_id:          str           = Field(min_length=1)
+    document_id:       str
+    document_title:    Optional[str] = None
+    text:              str
+    score:             float         = Field(ge=0.0, le=1.0)
+    taxonomy_paths:    list[str]     = Field(default_factory=list)
+    page:              Optional[int] = None
+    page_start:        Optional[int] = None
+    source_version:    Optional[str] = None
+    source_updated_at: Optional[str] = None
+    source_age_days:   Optional[int] = None
 
 
 class RetrievalResult(BaseModel):
@@ -144,16 +147,19 @@ class SourceAttribution(BaseModel):
     """Source citation for the synthesis answer.
     source_index maps to inline [n] citation markers in the answer text.
     """
-    source_index:   int
-    document_id:    str
-    document_title: str
-    chunk_id:       Optional[str] = None
-    snippet:        Optional[str] = None
-    page:           Optional[int] = None
-    page_number:    Optional[int] = None
-    page_label:     Optional[str] = None
-    verbatim_text:  Optional[str] = None
-    url:            Optional[str] = None
+    source_index:      int
+    document_id:       str
+    document_title:    str
+    chunk_id:          Optional[str] = None
+    snippet:           Optional[str] = None
+    page:              Optional[int] = None
+    page_number:       Optional[int] = None
+    page_label:        Optional[str] = None
+    verbatim_text:     Optional[str] = None
+    url:               Optional[str] = None
+    source_version:    Optional[str] = None
+    source_updated_at: Optional[str] = None
+    source_age_days:   Optional[int] = None
 
 
 class AssembledContext(BaseModel):

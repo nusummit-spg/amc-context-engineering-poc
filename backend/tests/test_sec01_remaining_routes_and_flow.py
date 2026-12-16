@@ -146,3 +146,89 @@ class TestEnrollmentFlowAndTenantIsolation:
         me_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {user_token}"})
         assert me_resp.status_code == 200
         assert me_resp.json()["user"]["username"] == username
+
+    def test_create_user_with_explicit_password_and_login_immediately(self, client, admin_headers):
+        username = f"direct_pass_user_{int(datetime.now().timestamp())}"
+        password = "StrongAdminSetPassword2026!"
+
+        # 1. Admin creates user with an explicit strong password
+        create_resp = client.post("/api/admin/users", json={
+            "username": username,
+            "display_name": "Direct Password User",
+            "email": f"{username}@example.com",
+            "role": "analyst",
+            "department": "Equities",
+            "tenant_id": "tenant_x",
+            "password": password,
+        }, headers=admin_headers)
+        assert create_resp.status_code == 201
+        data = create_resp.json()
+        assert data["status"] == "Active"
+        assert data["invitation_token"] is None
+        assert "password" not in data
+
+        # 2. User logs in immediately with that password
+        login_resp = client.post("/api/auth/login", json={
+            "username": username,
+            "password": password,
+        })
+        assert login_resp.status_code == 200
+        user_token = login_resp.json()["token"]
+
+        me_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {user_token}"})
+        assert me_resp.status_code == 200
+        assert me_resp.json()["user"]["username"] == username
+
+        # Clean up
+        client.delete(f"/api/admin/users/{username}", headers=admin_headers)
+
+    def test_create_user_rejects_short_password_and_admin_reset_activates_pending(self, client, admin_headers):
+        username = f"pending_reset_user_{int(datetime.now().timestamp())}"
+
+        # 1. Short explicit password rejected
+        bad_resp = client.post("/api/admin/users", json={
+            "username": username,
+            "display_name": "Short Pass",
+            "email": f"{username}@example.com",
+            "role": "analyst",
+            "password": "short",
+        }, headers=admin_headers)
+        assert bad_resp.status_code == 422
+
+        # 2. Create pending user via invitation flow
+        create_resp = client.post("/api/admin/users", json={
+            "username": username,
+            "display_name": "Pending Reset User",
+            "email": f"{username}@example.com",
+            "role": "analyst",
+        }, headers=admin_headers)
+        assert create_resp.status_code == 201
+        invite_token = create_resp.json()["invitation_token"]
+        assert invite_token
+
+        # 3. Admin sets password directly -> activates account and invalidates old invite token
+        new_password = "AdminResetPassword2026!"
+        set_resp = client.post(
+            f"/api/admin/users/{username}/password",
+            json={"new_password": new_password},
+            headers=admin_headers,
+        )
+        assert set_resp.status_code == 200
+        assert set_resp.json()["status"] == "Active"
+
+        # Old invitation token should no longer work
+        stale_accept = client.post("/api/auth/accept-invitation", json={
+            "invitation_token": invite_token,
+            "password": "AnotherStrongPassword2026!",
+        })
+        assert stale_accept.status_code in [400, 404]
+
+        # 4. User logs in with admin-set password
+        login_resp = client.post("/api/auth/login", json={
+            "username": username,
+            "password": new_password,
+        })
+        assert login_resp.status_code == 200
+
+        # Clean up
+        client.delete(f"/api/admin/users/{username}", headers=admin_headers)

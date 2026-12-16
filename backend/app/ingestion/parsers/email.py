@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from app.ingestion.parsers.base import BaseParser
+from app.ingestion.parsers.metadata_utils import extract_temporal_metadata
 from app.models.documents import Document, DocumentType, Section
 
 # Common reply-separators used to unwind a quoted thread.
@@ -56,6 +57,11 @@ def _build_document(path: Path, headers: dict, body: str) -> Document:
         )
         for i, part in enumerate(parts)
     ]
+    temporal = extract_temporal_metadata(
+        text=body,
+        source_version=headers.get("source_version") or None,
+        source_updated_at=headers.get("date") or None,
+    )
     return Document(
         filename=path.name,
         doc_type=DocumentType.EMAIL,
@@ -63,7 +69,7 @@ def _build_document(path: Path, headers: dict, body: str) -> Document:
         author=headers.get("from"),
         source_path=str(path),
         sections=sections or [Section(text=body, order=0)],
-        metadata=headers,
+        metadata={**headers, **temporal},
     )
 
 
@@ -112,6 +118,7 @@ class EmlParser(BaseParser):
             "to": str(msg.get("To", "")),
             "subject": str(msg.get("Subject", "")),
             "date": str(msg.get("Date", "")),
+            "source_version": str(msg.get("X-Source-Version", "")),
         }
         body_part = msg.get_body(preferencelist=("plain", "html"))
         body = body_part.get_content() if body_part else ""

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.clients.repair_client import get_repair_service_client
+from app.compliance.failure_taxonomy import CODE_TO_LABEL
 from app.feedback import issue_store
 from app.schemas.feedback_issues_table import (
     CLOSED_ISSUE_STATUSES,
@@ -255,15 +256,21 @@ class RepairLinkageService:
             "message": f"Issue '{issue.issue_id}' updated to status '{norm_status}'.",
         }
 
-    def get_issue_details(self, db: Session, issue_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve complete issue details along with linked feedback count and IDs.
+    def get_issue_details(
+        self,
+        db: Session,
+        issue_id: str,
+        max_entries: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve complete issue details along with category breakdown and linked feedback submissions.
 
         Args:
             db (Session): Database session instance.
             issue_id (str): Unique identifier of the issue.
+            max_entries (Optional[int]): Optional cap on returned feedback_entries rows.
 
         Returns:
-            Optional[Dict[str, Any]]: Dictionary containing result data or status.
+            Optional[Dict[str, Any]]: Dictionary containing issue metadata, category counts, and feedback entries.
         """
         issue = issue_store.get_issue_by_id(db, issue_id)
         if not issue:
@@ -275,6 +282,62 @@ class RepairLinkageService:
             .order_by(ResponseFeedback.created_at.desc())
             .all()
         )
+
+        category_counts: Dict[str, int] = {}
+        feedback_entries: List[Dict[str, Any]] = []
+
+        for idx, fb in enumerate(linked_feedbacks):
+            raw_cats = fb.categories if fb.categories is not None else fb.selected_categories
+            seen_codes: set[str] = set()
+            clean_codes: List[str] = []
+            if isinstance(raw_cats, list):
+                for raw in raw_cats:
+                    if isinstance(raw, str) and raw.strip():
+                        code = raw.strip().upper()
+                        if code not in seen_codes:
+                            seen_codes.add(code)
+                            clean_codes.append(code)
+                            category_counts[code] = category_counts.get(code, 0) + 1
+
+            if max_entries is None or idx < max_entries:
+                clean_text = (
+                    fb.feedback_text.strip()
+                    if isinstance(fb.feedback_text, str) and fb.feedback_text.strip()
+                    else None
+                )
+                feedback_entries.append({
+                    "feedback_id": fb.feedback_id,
+                    "actor_id": fb.actor_id,
+                    "actor_role": fb.actor_role,
+                    "selected_categories": clean_codes,
+                    "selected_category_details": [
+                        {"code": code, "label": CODE_TO_LABEL.get(code, code)}
+                        for code in clean_codes
+                    ],
+                    "feedback_text": clean_text,
+                    "query_text": fb.query_text,
+                    "response_id": fb.response_id,
+                    "session_id": fb.session_id,
+                    "turn_number": fb.turn_number,
+                    "match_type": fb.match_type,
+                    "created_at": fb.created_at,
+                    "updated_at": fb.updated_at,
+                })
+
+        if category_counts:
+            category_breakdown = [
+                {
+                    "code": code,
+                    "label": CODE_TO_LABEL.get(code, code),
+                    "count": cnt,
+                }
+                for code, cnt in sorted(
+                    category_counts.items(),
+                    key=lambda kv: (-kv[1], kv[0]),
+                )
+            ]
+        else:
+            category_breakdown = issue_store.get_issue_category_breakdown(db, issue.issue_id, limit=0)
 
         return {
             "issue_id": issue.issue_id,
@@ -291,6 +354,8 @@ class RepairLinkageService:
             "resolution_notes": issue.resolution_notes,
             "linked_feedback_count": len(linked_feedbacks),
             "linked_feedback_ids": [f.feedback_id for f in linked_feedbacks],
+            "category_breakdown": category_breakdown,
+            "feedback_entries": feedback_entries,
         }
 
 

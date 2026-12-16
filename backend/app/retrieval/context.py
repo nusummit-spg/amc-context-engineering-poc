@@ -97,7 +97,10 @@ class ContextAssembler:
 
         def source_index(document_id: str, title: str, chunk_id: str | None = None,
                          snippet: str | None = None, page: int | None = None,
-                         verbatim: str | None = None) -> int:
+                         verbatim: str | None = None,
+                         source_version: str | None = None,
+                         source_updated_at: str | None = None,
+                         source_age_days: int | None = None) -> int:
             """Source index.
 
             Args:
@@ -107,6 +110,9 @@ class ContextAssembler:
                 snippet (str | None): The snippet.
                 page (int | None): The page.
                 verbatim (str | None): The verbatim.
+                source_version (str | None): Document version tag.
+                source_updated_at (str | None): ISO UTC update timestamp.
+                source_age_days (int | None): Source age in days.
 
             Returns:
                 int: Resulting int instance.
@@ -133,7 +139,18 @@ class ContextAssembler:
                     page_label=f"p. {page_val}" if page_val is not None else "—",
                     verbatim_text=verbatim or snippet or "",
                     url=url_val,
+                    source_version=source_version,
+                    source_updated_at=source_updated_at,
+                    source_age_days=source_age_days,
                 ))
+            else:
+                existing = sources[doc_to_index[document_id] - 1]
+                if existing.source_version is None and source_version is not None:
+                    existing.source_version = source_version
+                if existing.source_updated_at is None and source_updated_at is not None:
+                    existing.source_updated_at = source_updated_at
+                if existing.source_age_days is None and source_age_days is not None:
+                    existing.source_age_days = source_age_days
             return doc_to_index[document_id]
 
         parts: list[str] = []
@@ -190,6 +207,9 @@ class ContextAssembler:
                 chunk.text,
                 page=chunk_page,
                 verbatim=chunk.text,
+                source_version=getattr(chunk, "source_version", None),
+                source_updated_at=getattr(chunk, "source_updated_at", None),
+                source_age_days=getattr(chunk, "source_age_days", None),
             )
             block = f"[{idx}] ({chunk.document_title}):\n{chunk.text}"
             cost = approx_tokens(block)

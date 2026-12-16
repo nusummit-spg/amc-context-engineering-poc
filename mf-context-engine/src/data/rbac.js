@@ -107,6 +107,35 @@ export function isAdminRole(role) {
   return norm === "admin" || norm === "administrator" || norm === "compliance_officer";
 }
 
+const BACKEND_ROLE_MAP = {
+  admin: AMCRole.COMPLIANCE_OFFICER,
+  administrator: AMCRole.COMPLIANCE_OFFICER,
+  compliance_officer: AMCRole.COMPLIANCE_OFFICER,
+  reviewer: AMCRole.FUND_MANAGER,
+  analyst: AMCRole.ESG_ANALYST,
+  viewer: AMCRole.RETAIL_INVESTOR,
+};
+
+export function formatRoleLabel(role) {
+  if (!role) return "Analyst";
+  if (ROLE_PERMISSIONS[role]) return role;
+  const norm = String(role).toLowerCase().trim();
+  if (norm === "admin" || norm === "administrator") return "Administrator (admin)";
+  if (norm === "compliance_officer") return AMCRole.COMPLIANCE_OFFICER;
+  if (norm === "reviewer") return AMCRole.FUND_MANAGER;
+  if (norm === "analyst") return AMCRole.ESG_ANALYST;
+  if (norm === "viewer") return AMCRole.RETAIL_INVESTOR;
+  return role;
+}
+
+export function getRolePermissions(role) {
+  if (!role) return {};
+  if (ROLE_PERMISSIONS[role]) return ROLE_PERMISSIONS[role];
+  const norm = String(role).toLowerCase().trim();
+  const mapped = BACKEND_ROLE_MAP[norm];
+  return mapped ? (ROLE_PERMISSIONS[mapped] || {}) : {};
+}
+
 export const DEFAULT_USER_PROFILES = [
   {
     username: "sarah.compliance",

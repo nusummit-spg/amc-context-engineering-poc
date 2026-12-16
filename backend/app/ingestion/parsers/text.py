@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from app.ingestion.parsers.base import BaseParser
+from app.ingestion.parsers.metadata_utils import extract_temporal_metadata
 from app.models.documents import Document, DocumentType, Section
 
 _MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.*)$", re.MULTILINE)
@@ -53,6 +54,7 @@ class MarkdownParser(BaseParser):
             title=path.stem.replace("_", " "),
             source_path=str(path),
             sections=[s for s in sections if s.text] or [Section(text="", order=0)],
+            metadata=extract_temporal_metadata(text=text),
         )
 
 
@@ -80,4 +82,5 @@ class PlainTextParser(BaseParser):
             title=path.stem.replace("_", " "),
             source_path=str(path),
             sections=sections,
+            metadata=extract_temporal_metadata(text=text),
         )

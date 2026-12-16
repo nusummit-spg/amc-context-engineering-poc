@@ -1,0 +1,13 @@
+SCHEME METADATA AND IDENTIFIERS:
+Entity: NuSummit Horizon Flexi Cap Fund
+ISIN: INF999K01T01
+AMC: NuSummit Asset Management Pvt. Ltd.
+Benchmark: NIFTY 500 TRI
+Source Version: v1
+As Of Date: 2026-10-31
+
+HISTORICAL DIRECT PLAN TER:
+For NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01), the historical Direct Plan Total Expense Ratio (TER) was 1.05% per annum.
+
+SEBI AND AMFI REGULATORY THRESHOLD:
+Under SEBI and AMFI compliance guidelines, NuSummit Horizon Flexi Cap Fund (ISIN: INF999K01T01) maintains a minimum statutory equity allocation of 65% of total assets.

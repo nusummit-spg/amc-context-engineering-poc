@@ -27,7 +27,7 @@ import {
 } from "lucide-react";
 import { useAppState } from "../state/AppState";
 import { useToast } from "./widgets/Toast";
-import { ROLE_PERMISSIONS, isAdminRole } from "../data/rbac";
+import { getRolePermissions, formatRoleLabel, isAdminRole } from "../data/rbac";
 import { formatSidebarSessions } from "../utils/chatSessionUtils";
 import { FEATURES } from "../config/features";
 import { isPilotMode } from "../utils/pilotSources";
@@ -79,7 +79,7 @@ export default function Sidebar() {
   const pushToast = useToast();
 
   const role = activeUser?.role || "Compliance & Regulatory Officer";
-  const perms = ROLE_PERMISSIONS[role] || {};
+  const perms = getRolePermissions(role);
   const canAdmin = isAdminRole(role);
   const canCompare = perms.can_access_compare_tab ?? true;
   const canAnalytics = perms.can_access_analytics_tab ?? true;
@@ -438,7 +438,7 @@ export default function Sidebar() {
             <div className="cg-popover-role-card">
               <div className="cg-popover-role-row">
                 <span className="cg-popover-role-label">Role:</span>
-                <span className="cg-popover-role-val">{activeUser?.role || "Compliance Officer"}</span>
+                <span className="cg-popover-role-val">{formatRoleLabel(activeUser?.role || "Compliance Officer")}</span>
               </div>
               <div className="cg-popover-role-row">
                 <span className="cg-popover-role-label">Dept:</span>
@@ -509,7 +509,9 @@ export default function Sidebar() {
           <div className="cg-account-avatar">{initials}</div>
           <div className="cg-account-info">
             <div className="cg-account-name">{activeUser?.full_name || "AMC User"}</div>
-            <div className="cg-account-role">{activeUser?.role ? activeUser.role.split("/")[0].trim() : "Compliance"}</div>
+            <div className="cg-account-role">
+              {activeUser?.role ? formatRoleLabel(activeUser.role).split("/")[0].trim() : "Compliance"}
+            </div>
           </div>
           <div className="cg-account-more">
             <MoreHorizontal size={16} strokeWidth={1.75} />

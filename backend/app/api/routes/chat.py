@@ -214,6 +214,9 @@ async def _run_v2_chat(
             "snippet": c.text[:300],
             "page": getattr(c, "page", None),
             "url": get_pdf_url(c.document_title or c.document_id, getattr(c, "page", None)),
+            "source_version": getattr(c, "source_version", None),
+            "source_updated_at": getattr(c, "source_updated_at", None),
+            "source_age_days": getattr(c, "source_age_days", None),
         }
         for i, c in enumerate((retrieval_res.chunks if retrieval_res else [])[:5])
     ]

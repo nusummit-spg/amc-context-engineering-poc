@@ -7,21 +7,37 @@ import { incompleteAnswerText } from "../utils/answer40.js";
 
 export const API_BASE = "/api";
 
+function readValidStoredSession() {
+  if (typeof window === "undefined") return null;
+  const candidates = [];
+  try {
+    const rawSession = sessionStorage.getItem("ns_cg_auth_session_v1");
+    if (rawSession) candidates.push(JSON.parse(rawSession));
+  } catch {}
+  try {
+    const rawLocal = localStorage.getItem("ns_cg_auth_session_v1");
+    if (rawLocal) candidates.push(JSON.parse(rawLocal));
+  } catch {}
+
+  const nowMs = Date.now();
+  for (const session of candidates) {
+    if (!session || session.isAuthenticated === false || !session.token) continue;
+    if (session.expiresAt && session.expiresAt * 1000 <= nowMs) continue;
+    return session;
+  }
+  return null;
+}
+
 export function getAuthHeaders() {
   const headers = {};
-  if (typeof window !== "undefined") {
-    try {
-      const stored = sessionStorage.getItem("ns_cg_auth_session_v1") || localStorage.getItem("ns_cg_auth_session_v1");
-      if (stored) {
-        const session = JSON.parse(stored);
-        if (session?.token) {
-          headers["Authorization"] = `Bearer ${session.token}`;
-        }
-        if (session?.authedUsername) {
-          headers["X-User-ID"] = session.authedUsername;
-        }
-      }
-    } catch {}
+  const session = readValidStoredSession();
+  if (session) {
+    if (session.token) {
+      headers["Authorization"] = `Bearer ${session.token}`;
+    }
+    if (session.authedUsername) {
+      headers["X-User-ID"] = session.authedUsername;
+    }
   }
   return headers;
 }
@@ -53,11 +69,26 @@ async function request(endpoint, options = {}) {
       let errorDetail = "";
       try {
         const errorJson = await res.json();
-        errorDetail = errorJson.detail || errorJson.message || JSON.stringify(errorJson);
+        if (Array.isArray(errorJson?.detail)) {
+          errorDetail = errorJson.detail.map((d) => d?.msg || JSON.stringify(d)).join("; ");
+        } else {
+          errorDetail = errorJson?.detail || errorJson?.error?.message || errorJson?.message || JSON.stringify(errorJson);
+        }
       } catch {
         errorDetail = await res.text();
       }
-      throw new Error(`API Error (${res.status}): ${errorDetail || res.statusText}`);
+      if (res.status === 401 && typeof window !== "undefined") {
+        try {
+          window.dispatchEvent(
+            new CustomEvent("ns:auth-unauthorized", {
+              detail: { endpoint, status: 401, detail: errorDetail },
+            })
+          );
+        } catch {}
+      }
+      const err = new Error(`API Error (${res.status}): ${errorDetail || res.statusText}`);
+      err.status = res.status;
+      throw err;
     }
 
     if (res.status === 204 || res.status === 205) {
@@ -97,8 +128,15 @@ async function authRequest(endpoint, options = {}) {
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
-    const message = data?.error?.message || "Something went wrong. Please try again.";
-    const err = new Error(message);
+    let message = data?.error?.message;
+    if (!message) {
+      if (typeof data?.detail === "string") {
+        message = data.detail;
+      } else if (Array.isArray(data?.detail)) {
+        message = data.detail.map((d) => d?.msg).filter(Boolean).join("; ");
+      }
+    }
+    const err = new Error(message || "Something went wrong. Please try again.");
     err.status = res.status;
     err.code = data?.error?.code;
     throw err;
@@ -108,7 +146,7 @@ async function authRequest(endpoint, options = {}) {
 }
 
 /**
- * Authenticates against the Python backend's JSON-backed user repository.
+ * Authenticates against the Python backend's user repository.
  * Never validates credentials in the browser — the frontend only ever
  * forwards what the user typed and relays the backend's response.
  * Resolves to `{ token, expires_at, user }` on success; rejects with an
@@ -118,6 +156,17 @@ export async function loginUser({ username, password, rememberMe = false }) {
   return await authRequest("/auth/login", {
     method: "POST",
     body: JSON.stringify({ username, password, remember_me: rememberMe }),
+  });
+}
+
+/**
+ * Redeems a one-time invitation token and sets the user's initial password,
+ * activating the account.
+ */
+export async function acceptInvitation({ invitationToken, password }) {
+  return await authRequest("/auth/accept-invitation", {
+    method: "POST",
+    body: JSON.stringify({ invitation_token: invitationToken, password }),
   });
 }
 
@@ -562,6 +611,13 @@ export async function updateUserProfile(username, payload) {
   return await request(`/admin/users/${encodeURIComponent(username)}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function setUserPassword(username, newPassword) {
+  return await request(`/admin/users/${encodeURIComponent(username)}/password`, {
+    method: "POST",
+    body: JSON.stringify({ new_password: newPassword }),
   });
 }
 

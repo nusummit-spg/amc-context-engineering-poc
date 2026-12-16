@@ -366,5 +366,45 @@
       "chunks_count": 2,
       "indexed_chunks": 2
     }
+  },
+  "47205d5fa160186e5980924497878455cb8859370e35b147ad52d6b39e0c1ac3": {
+    "document_version_id": "47205d5fa160186e5980924497878455cb8859370e35b147ad52d6b39e0c1ac3",
+    "corpus_version": "v2_baseline_20260814",
+    "history": [
+      {
+        "stage": "parsed",
+        "timestamp": "2026-12-15T12:46:03.689615",
+        "error": null
+      },
+      {
+        "stage": "chunked",
+        "timestamp": "2026-12-15T12:46:03.693363",
+        "error": null
+      },
+      {
+        "stage": "graph_written",
+        "timestamp": "2026-12-15T12:46:15.295494",
+        "error": null
+      },
+      {
+        "stage": "vector_written",
+        "timestamp": "2026-12-15T12:46:16.008583",
+        "error": null
+      },
+      {
+        "stage": "activated",
+        "timestamp": "2026-12-15T12:46:16.010558",
+        "error": null
+      }
+    ],
+    "current_stage": "activated",
+    "created_at": "2026-12-15T12:46:03.689615",
+    "updated_at": "2026-12-15T12:46:16.010558",
+    "metadata": {
+      "filename": "nusummit_horizon_flexi_cap_v2.pdf",
+      "doc_id": "3b0831c035e3355846bcb9695123fd80451654d55fc7aab3bb2bb8ae32a57d3a",
+      "chunks_count": 7,
+      "indexed_chunks": 7
+    }
   }
 }

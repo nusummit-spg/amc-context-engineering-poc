@@ -336,7 +336,8 @@ class VectorStore:
             ids = self._allocate_ids_locked(len(chunks))
             await asyncio.to_thread(self._index.add_with_ids, matrix, ids)
             for fid, chunk in zip(ids.tolist(), chunks):
-                self._payloads[fid] = {
+                ch_meta = chunk.metadata if isinstance(getattr(chunk, "metadata", None), dict) else {}
+                payload = {
                     "chunk_id": chunk.chunk_id,
                     "document_id": chunk.document_id,
                     "document_version_id": getattr(chunk, "document_version_id", None) or document_meta.get("document_version_id"),
@@ -359,6 +360,11 @@ class VectorStore:
                     "taxonomy_paths": chunk.taxonomy_paths,
                     "entity_ids": chunk.entity_ids,
                 }
+                for tkey in ("source_version", "source_updated_at", "source_age_days"):
+                    tval = ch_meta.get(tkey) if ch_meta.get(tkey) is not None else document_meta.get(tkey)
+                    if tval is not None:
+                        payload[tkey] = tval
+                self._payloads[fid] = payload
             await asyncio.to_thread(self._persist)
         return len(chunks)
 

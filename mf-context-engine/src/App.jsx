@@ -19,7 +19,7 @@ import MultiRegionPage from "./views/pages/MultiRegionPage";
 import GovernancePage from "./views/pages/GovernancePage";
 import LoginScreen from "./components/auth/LoginScreen";
 import { useAppState } from "./state/AppState";
-import { ROLE_PERMISSIONS, isAdminRole } from "./data/rbac";
+import { getRolePermissions, isAdminRole } from "./data/rbac";
 import { FEATURES } from "./config/features";
 
 function AdminView() {
@@ -58,7 +58,7 @@ export default function App() {
   }
 
   const role = activeUser?.role || "Compliance & Regulatory Officer";
-  const perms = ROLE_PERMISSIONS[role] || {};
+  const perms = getRolePermissions(role);
 
   const canCompare = perms.can_access_compare_tab ?? true;
   const canAnalytics = perms.can_access_analytics_tab ?? true;

@@ -308,7 +308,7 @@ class IngestionPipeline:
             setattr(ch, "content_sha256", content_sha)
             setattr(ch, "corpus_version", self._corpus_version)
 
-        indexed = await self._vector.index_chunks(chunks, {
+        doc_meta = {
             "title": document.title,
             "filename": document.filename,
             "canonical_path": source_rel_path,
@@ -318,7 +318,13 @@ class IngestionPipeline:
             "corpus_version": self._corpus_version,
             "doc_type": document.doc_type.value,
             "category": document.category.value,
-        })
+        }
+        if isinstance(document.metadata, dict):
+            for tkey in ("source_version", "source_updated_at", "source_age_days"):
+                if document.metadata.get(tkey) is not None:
+                    doc_meta[tkey] = document.metadata[tkey]
+
+        indexed = await self._vector.index_chunks(chunks, doc_meta)
         self._ledger.record_stage(doc_ver_id, IngestionStage.VECTOR_WRITTEN, {"indexed_chunks": indexed})
         self._ledger.record_stage(doc_ver_id, IngestionStage.ACTIVATED)
 

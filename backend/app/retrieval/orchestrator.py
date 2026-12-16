@@ -206,6 +206,9 @@ class RetrievalOrchestrator:
                 taxonomy_paths=h.get("taxonomy_paths", []),
                 page=h.get("page_start", 1),
                 page_start=h.get("page_start", 1),
+                source_version=h.get("source_version"),
+                source_updated_at=h.get("source_updated_at"),
+                source_age_days=h.get("source_age_days"),
             )
             for h in hits
         ]

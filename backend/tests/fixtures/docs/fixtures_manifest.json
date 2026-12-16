@@ -1,0 +1,277 @@
+{
+  "schema_version": "1.0",
+  "entity_name": "NuSummit Horizon Flexi Cap Fund",
+  "isin": "INF999K01T01",
+  "amc": "NuSummit Asset Management Pvt. Ltd.",
+  "pdf_fixtures": [
+    {
+      "filename": "nusummit_horizon_flexi_cap_v2.pdf",
+      "doc_type": "pdf",
+      "source_version": "v2",
+      "source_age_days": 1,
+      "as_of_date_offset_days": 0,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "0.85%",
+        "NAV": "₹142.50",
+        "AUM": "₹4500 Cr",
+        "EXIT_LOAD": "1.00%",
+        "MINIMUM_INVESTMENT": "₹5000",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "mandatory",
+        "regulatory",
+        "breach"
+      ]
+    },
+    {
+      "filename": "nusummit_horizon_flexi_cap_v1_stale.pdf",
+      "doc_type": "pdf",
+      "source_version": "v1",
+      "source_age_days": 45,
+      "as_of_date_offset_days": -45,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "1.05%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "statutory"
+      ]
+    }
+  ],
+  "docx_fixtures": [
+    {
+      "filename": "nusummit_horizon_flexi_cap_v2.docx",
+      "doc_type": "docx",
+      "source_version": "v2",
+      "source_age_days": 0,
+      "as_of_date_offset_days": 0,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "0.85%",
+        "NAV": "₹142.50",
+        "AUM": "₹4500 Cr",
+        "EXIT_LOAD": "1.00%",
+        "MINIMUM_INVESTMENT": "₹5000",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "mandatory",
+        "regulatory",
+        "breach"
+      ]
+    },
+    {
+      "filename": "nusummit_horizon_flexi_cap_v1_stale.docx",
+      "doc_type": "docx",
+      "source_version": "v1",
+      "source_age_days": 45,
+      "as_of_date_offset_days": -45,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "1.05%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "statutory"
+      ]
+    }
+  ],
+  "pptx_fixtures": [
+    {
+      "filename": "nusummit_horizon_flexi_cap_v2.pptx",
+      "doc_type": "pptx",
+      "slide_count": 6,
+      "source_version": "v2",
+      "source_age_days": 0,
+      "as_of_date_offset_days": 0,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "0.85%",
+        "NAV": "₹142.50",
+        "AUM": "₹4500 Cr",
+        "EXIT_LOAD": "1.00%",
+        "MINIMUM_INVESTMENT": "₹5000",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "mandatory",
+        "regulatory",
+        "breach"
+      ]
+    },
+    {
+      "filename": "nusummit_horizon_flexi_cap_v1_stale.pptx",
+      "doc_type": "pptx",
+      "slide_count": 2,
+      "source_version": "v1",
+      "source_age_days": 45,
+      "as_of_date_offset_days": -45,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "1.05%",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "statutory"
+      ]
+    }
+  ],
+  "eml_fixtures": [
+    {
+      "filename": "nusummit_horizon_flexi_cap_v2.eml",
+      "doc_type": "email",
+      "source_version": "v2",
+      "source_age_days": 0,
+      "date_header_offset_days": 0,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "0.85%",
+        "NAV": "₹142.50",
+        "AUM": "₹4500 Cr",
+        "EXIT_LOAD": "1.00%",
+        "MINIMUM_INVESTMENT": "₹5000",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "mandatory",
+        "regulatory",
+        "breach"
+      ]
+    },
+    {
+      "filename": "nusummit_horizon_flexi_cap_v1_stale.eml",
+      "doc_type": "email",
+      "source_version": "v1",
+      "source_age_days": 45,
+      "date_header_offset_days": -45,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "1.05%",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "statutory"
+      ]
+    }
+  ],
+  "txt_fixtures": [
+    {
+      "filename": "nusummit_horizon_flexi_cap_v2.txt",
+      "doc_type": "text",
+      "source_version": "v2",
+      "source_age_days": 0,
+      "as_of_date_offset_days": 0,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "0.85%",
+        "NAV": "₹142.50",
+        "AUM": "₹4500 Cr",
+        "EXIT_LOAD": "1.00%",
+        "MINIMUM_INVESTMENT": "₹5000",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "mandatory",
+        "regulatory",
+        "breach"
+      ]
+    },
+    {
+      "filename": "nusummit_horizon_flexi_cap_v1_stale.txt",
+      "doc_type": "text",
+      "source_version": "v1",
+      "source_age_days": 45,
+      "as_of_date_offset_days": -45,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "1.05%",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "statutory"
+      ]
+    }
+  ],
+  "md_fixtures": [
+    {
+      "filename": "nusummit_horizon_flexi_cap_factsheet.md",
+      "doc_type": "markdown",
+      "source_version": "v2",
+      "source_age_days": 1,
+      "as_of_date_offset_days": 0,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "0.85%",
+        "NAV": "₹142.50",
+        "AUM": "₹4500 Cr",
+        "EXIT_LOAD": "1.00%",
+        "MINIMUM_INVESTMENT": "₹5000",
+        "EQUITY_ALLOCATION": "65%"
+      },
+      "compliance_keywords": [
+        "SEBI",
+        "AMFI",
+        "mandatory",
+        "regulatory",
+        "breach"
+      ]
+    },
+    {
+      "filename": "nusummit_horizon_flexi_cap_v1_stale.md",
+      "doc_type": "markdown",
+      "source_version": "v1",
+      "source_age_days": 45,
+      "as_of_date_offset_days": -45,
+      "entity_name": "NuSummit Horizon Flexi Cap Fund",
+      "isin": "INF999K01T01",
+      "amc": "NuSummit Asset Management Pvt. Ltd.",
+      "metrics": {
+        "TER": "1.05%"
+      },
+      "compliance_keywords": []
+    }
+  ]
+}

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from typing import Optional
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.auth.repository import AuthUserRecord, UserRepository
@@ -62,9 +63,9 @@ class SqlUserRepository(UserRepository):
         try:
             clean = username.strip().lower()
 
-            # Query case-insensitive
+            # Exact case-insensitive lookup (avoid LIKE wildcard issues with '_' and '%')
             user = session.query(AuthUser).filter(
-                AuthUser.username.ilike(clean)
+                func.lower(AuthUser.username) == clean
             ).first()
 
             if user:
@@ -85,7 +86,7 @@ class SqlUserRepository(UserRepository):
             if "." in clean:
                 alt = clean.replace(".", "_")
                 user = session.query(AuthUser).filter(
-                    AuthUser.username.ilike(alt)
+                    func.lower(AuthUser.username) == alt
                 ).first()
                 if user:
                     return AuthUserRecord(
@@ -103,7 +104,7 @@ class SqlUserRepository(UserRepository):
             if "_" in clean:
                 alt = clean.replace("_", ".")
                 user = session.query(AuthUser).filter(
-                    AuthUser.username.ilike(alt)
+                    func.lower(AuthUser.username) == alt
                 ).first()
                 if user:
                     return AuthUserRecord(
@@ -162,8 +163,8 @@ class SqlUserRepository(UserRepository):
         Raises:
             Exception: If user already exists or database error
         """
-        # Check if user exists
-        existing = db.query(AuthUser).filter_by(username=username).first()
+        # Check if user exists (exact case-insensitive)
+        existing = db.query(AuthUser).filter(func.lower(AuthUser.username) == username.strip().lower()).first()
         if existing:
             raise ValueError(f"User {username} already exists")
 

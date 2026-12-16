@@ -11,6 +11,7 @@ from pathlib import Path
 from docx import Document as DocxFile
 
 from app.ingestion.parsers.base import BaseParser
+from app.ingestion.parsers.metadata_utils import extract_temporal_metadata
 from app.models.documents import Document, DocumentType, Section
 
 
@@ -65,6 +66,12 @@ class DocxParser(BaseParser):
         flush()
 
         author = docx.core_properties.author or None
+        temporal = extract_temporal_metadata(
+            text="\n".join(s.text for s in sections),
+            extra_text=docx.core_properties.subject or None,
+            source_version=docx.core_properties.version or None,
+            source_updated_at=docx.core_properties.modified or docx.core_properties.created,
+        )
         return Document(
             filename=path.name,
             doc_type=DocumentType.DOCX,
@@ -72,4 +79,5 @@ class DocxParser(BaseParser):
             author=author,
             source_path=str(path),
             sections=sections or [Section(text="", order=0)],
+            metadata=temporal,
         )

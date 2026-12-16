@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from "react";
 import { useAppState } from "../../state/AppState";
+import { acceptInvitation } from "../../services/api";
 import { validateLoginForm } from "../../utils/authValidation";
 import SealMotif from "./SealMotif";
 import "./LoginScreen.css";
@@ -30,11 +31,32 @@ export default function LoginScreen() {
 
   const [fieldErrors, setFieldErrors] = useState({});
   const [authError, setAuthError] = useState(null);
+  const [authSuccess, setAuthSuccess] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successUser, setSuccessUser] = useState(null);
   const [isExiting, setIsExiting] = useState(false);
   const [animState, setAnimState] = useState("settle");
   const [showRegisterHint, setShowRegisterHint] = useState(false);
+
+  const [mode, setMode] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get("invite") ? "activate" : "login";
+    } catch {
+      return "login";
+    }
+  });
+  const [inviteToken, setInviteToken] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get("invite") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showNewPassword, setShowNewPassword] = useState(false);
 
   const userIdInputRef = useRef(null);
   const passwordInputRef = useRef(null);
@@ -75,6 +97,7 @@ export default function LoginScreen() {
     if (isSubmitting || successUser) return;
 
     setAuthError(null);
+    setAuthSuccess(null);
 
     const cleanUserId = userId.trim();
     const errors = validateLoginForm({ userId: cleanUserId, password });
@@ -158,6 +181,64 @@ export default function LoginScreen() {
     }
   };
 
+  const handleActivateSubmit = async (e) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+
+    setAuthError(null);
+    setAuthSuccess(null);
+
+    const cleanToken = inviteToken.trim();
+    const errors = {};
+    if (!cleanToken || cleanToken.length < 32) {
+      errors.inviteToken = "Enter the full invitation token (at least 32 characters)";
+    }
+    if (!newPassword || newPassword.length < 12) {
+      errors.newPassword = "Password must be at least 12 characters";
+    }
+    if (newPassword !== confirmPassword) {
+      errors.confirmPassword = "Passwords do not match";
+    }
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      return;
+    }
+
+    setFieldErrors({});
+    setIsSubmitting(true);
+    try {
+      const resp = await acceptInvitation({
+        invitationToken: cleanToken,
+        password: newPassword,
+      });
+      const activatedUser = resp?.username || "";
+      setMode("login");
+      if (activatedUser) {
+        setUserId(activatedUser);
+      }
+      setPassword("");
+      setInviteToken("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setAuthSuccess(
+        activatedUser
+          ? `Account activated for '${activatedUser}'. Sign in with your new password.`
+          : "Account activated. You can now sign in with your new password."
+      );
+    } catch (err) {
+      setAuthError(err?.message || "Could not activate account. Check your invitation token and try again.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const switchMode = (nextMode) => {
+    setMode(nextMode);
+    setFieldErrors({});
+    setAuthError(null);
+    setAuthSuccess(null);
+  };
+
   const isFormDisabled = isSubmitting || !!successUser;
 
   return (
@@ -182,9 +263,174 @@ export default function LoginScreen() {
             <span className="login-brand-name">AMC Context Engine</span>
           </div>
 
-          <h1 className="login-title">Welcome back</h1>
-          <p className="login-subhead">Sign in to continue to your regulatory intelligence workspace.</p>
+          <h1 className="login-title">
+            {mode === "activate" ? "Activate your account" : "Welcome back"}
+          </h1>
+          <p className="login-subhead">
+            {mode === "activate"
+              ? "Enter your one-time invitation token and choose a password (minimum 12 characters)."
+              : "Sign in to continue to your regulatory intelligence workspace."}
+          </p>
 
+          {mode === "activate" ? (
+            <form className="login-form" onSubmit={handleActivateSubmit} noValidate>
+              <div className="login-field-group">
+                <label htmlFor="invite-token-input" className="login-label">
+                  Invitation Token
+                </label>
+                <div className="login-input-wrapper">
+                  <span className="login-input-icon" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12.5 7.5a3.5 3.5 0 1 1-4.95 4.95L3 17v-3h3v-3h2.5" />
+                      <circle cx="13.5" cy="6.5" r="1" />
+                    </svg>
+                  </span>
+                  <input
+                    id="invite-token-input"
+                    type="text"
+                    className={`login-input ${fieldErrors.inviteToken ? "has-error" : ""}`}
+                    placeholder="Paste your one-time invitation token"
+                    value={inviteToken}
+                    onChange={(e) => {
+                      setInviteToken(e.target.value);
+                      if (fieldErrors.inviteToken) setFieldErrors((p) => ({ ...p, inviteToken: null }));
+                      if (authError) setAuthError(null);
+                    }}
+                    disabled={isSubmitting}
+                    autoCapitalize="none"
+                    spellCheck="false"
+                  />
+                </div>
+                {fieldErrors.inviteToken && (
+                  <div className="login-inline-error" role="alert">
+                    {fieldErrors.inviteToken}
+                  </div>
+                )}
+              </div>
+
+              <div className="login-field-group">
+                <label htmlFor="invite-new-password" className="login-label">
+                  New Password (min 12 chars)
+                </label>
+                <div className="login-input-wrapper">
+                  <span className="login-input-icon" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="4" y="9" width="12" height="8" rx="2" />
+                      <path d="M6.5 9V6a3.5 3.5 0 0 1 7 0v3" />
+                    </svg>
+                  </span>
+                  <input
+                    id="invite-new-password"
+                    type={showNewPassword ? "text" : "password"}
+                    className={`login-input login-input--password ${fieldErrors.newPassword ? "has-error" : ""}`}
+                    placeholder="At least 12 characters"
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value);
+                      if (fieldErrors.newPassword) setFieldErrors((p) => ({ ...p, newPassword: null }));
+                      if (authError) setAuthError(null);
+                    }}
+                    disabled={isSubmitting}
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    className="login-password-toggle"
+                    onClick={() => setShowNewPassword(!showNewPassword)}
+                    aria-label={showNewPassword ? "Hide password" : "Show password"}
+                    disabled={isSubmitting}
+                  >
+                    {showNewPassword ? (
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+                        <line x1="1" y1="1" x2="23" y2="23" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                        <circle cx="12" cy="12" r="3" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
+                {fieldErrors.newPassword && (
+                  <div className="login-inline-error" role="alert">
+                    {fieldErrors.newPassword}
+                  </div>
+                )}
+              </div>
+
+              <div className="login-field-group">
+                <label htmlFor="invite-confirm-password" className="login-label">
+                  Confirm Password
+                </label>
+                <div className="login-input-wrapper">
+                  <span className="login-input-icon" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="4" y="9" width="12" height="8" rx="2" />
+                      <path d="M6.5 9V6a3.5 3.5 0 0 1 7 0v3" />
+                    </svg>
+                  </span>
+                  <input
+                    id="invite-confirm-password"
+                    type={showNewPassword ? "text" : "password"}
+                    className={`login-input ${fieldErrors.confirmPassword ? "has-error" : ""}`}
+                    placeholder="Re-enter your password"
+                    value={confirmPassword}
+                    onChange={(e) => {
+                      setConfirmPassword(e.target.value);
+                      if (fieldErrors.confirmPassword) setFieldErrors((p) => ({ ...p, confirmPassword: null }));
+                      if (authError) setAuthError(null);
+                    }}
+                    disabled={isSubmitting}
+                    autoComplete="new-password"
+                  />
+                </div>
+                {fieldErrors.confirmPassword && (
+                  <div className="login-inline-error" role="alert">
+                    {fieldErrors.confirmPassword}
+                  </div>
+                )}
+              </div>
+
+              <div className="login-feedback-area" aria-live="polite">
+                {authError && (
+                  <p className="login-auth-error" role="alert">
+                    {authError}
+                  </p>
+                )}
+              </div>
+
+              <div className="login-action-group">
+                <button
+                  type="submit"
+                  className="login-submit-btn"
+                  disabled={isSubmitting}
+                >
+                  {isSubmitting ? (
+                    <>
+                      <span className="login-spinner" aria-hidden="true" />
+                      Activating…
+                    </>
+                  ) : (
+                    "Activate Account"
+                  )}
+                </button>
+              </div>
+
+              <div className="login-register-row">
+                <span>Already activated?</span>
+                <button
+                  type="button"
+                  className="login-forgot-link"
+                  onClick={() => switchMode("login")}
+                  disabled={isSubmitting}
+                >
+                  Back to Sign In
+                </button>
+              </div>
+            </form>
+          ) : (
           <form className="login-form" onSubmit={handleSubmit} noValidate>
             {/* User ID Field */}
             <div className="login-field-group">
@@ -298,6 +544,11 @@ export default function LoginScreen() {
 
             {/* Quiet Feedback Area */}
             <div className="login-feedback-area" aria-live="polite">
+              {authSuccess && (
+                <p className="login-auth-success" role="status">
+                  {authSuccess}
+                </p>
+              )}
               {authError && (
                 <p className="login-auth-error" role="alert">
                   {authError}
@@ -325,11 +576,20 @@ export default function LoginScreen() {
               </button>
             </div>
 
-            {/* Registration — architecture is in place; disabled pending DB-backed accounts */}
+            {/* Activation / Registration */}
             <div className="login-register-row">
-              <span>New here?</span>
+              <span>Have an invitation token?</span>
+              <button
+                type="button"
+                className="login-forgot-link"
+                onClick={() => switchMode("activate")}
+                disabled={isFormDisabled}
+              >
+                Activate account
+              </button>
               <span
                 className="login-register-tooltip-wrapper"
+                style={{ marginLeft: "auto" }}
                 onMouseEnter={() => setShowRegisterHint(true)}
                 onMouseLeave={() => setShowRegisterHint(false)}
                 onFocus={() => setShowRegisterHint(true)}
@@ -341,17 +601,18 @@ export default function LoginScreen() {
                   disabled
                   aria-describedby="login-register-tooltip"
                 >
-                  Create account
+                  Self-signup
                 </button>
-                <span className="login-register-badge">Coming soon</span>
+                <span className="login-register-badge">Admin only</span>
                 {showRegisterHint && (
                   <span className="login-register-tooltip" role="tooltip" id="login-register-tooltip">
-                    Self-service registration is on the way — for now, ask your administrator to set up your account.
+                    Ask your administrator to create your account or issue an invitation token.
                   </span>
                 )}
               </span>
             </div>
           </form>
+          )}
 
           <p className="login-footnote">© {new Date().getFullYear()} NuSummit Technologies. All rights reserved.</p>
         </div>

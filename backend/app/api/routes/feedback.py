@@ -465,7 +465,7 @@ def get_feedback_issue(
     current_user: CurrentUser,
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Retrieve full issue metadata, repair task linkage, and linked feedback entries."""
+    """Retrieve full issue metadata, repair task linkage, category breakdown, and linked feedback entries."""
     if not is_admin_tier_role(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -474,6 +474,13 @@ def get_feedback_issue(
     linkage = get_repair_linkage_service()
     details = linkage.get_issue_details(db, issue_id)
     if not details:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"FeedbackIssue '{issue_id}' not found",
+        )
+    user_tenant = getattr(current_user, "tenant_id", None)
+    issue_tenant = details.get("tenant_id")
+    if user_tenant and issue_tenant and issue_tenant != user_tenant:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"FeedbackIssue '{issue_id}' not found",
@@ -535,7 +542,7 @@ def list_feedback_issues(
     linkage = get_repair_linkage_service()
     items = []
     for item in items_db:
-        details = linkage.get_issue_details(db, item.issue_id)
+        details = linkage.get_issue_details(db, item.issue_id, max_entries=10)
         if details:
             items.append(details)
 
